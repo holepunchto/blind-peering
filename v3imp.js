@@ -1,0 +1,229 @@
+const b4a = require('b4a')
+const HyperDHTAddress = require('hyperdht-address')
+const os = require('os')
+const SuspendResource = require('suspend-resource')
+const { version } = require('./package.json')
+const BlindPeer = require('./lib/blind-peer.js')
+const AutobaseTracker = require('./lib/autobase.js')
+const AutobeeTracker = require('./lib/autobee.js')
+const BlindPeeringError = require('./lib/errors.js')
+
+const MAX_BATCH_MIN = 3
+const MAX_BATCH_MAX = 9
+const BATCH_IDLE_WAIT = 2000
+const BATCH_MAX_WAIT = 10_000
+
+class BlindPeering extends SuspendResource {
+  /**
+   * @param {import('hyperdht')} dht
+   * @param {import('corestore')} store
+   */
+  constructor(dht, store, opts = {}) {
+    const {
+      suspended = false,
+      wakeup = null,
+      gcWait = 2000,
+      relayThrough = null,
+      maxBatchMin = MAX_BATCH_MIN,
+      maxBatchMax = MAX_BATCH_MAX,
+      batchIdleWait = BATCH_IDLE_WAIT,
+      batchMaxWait = BATCH_MAX_WAIT,
+      backoffResetWait = 10000,
+      client = null,
+      skipConnectionMetadata = false
+    } = opts
+
+    super({ suspended })
+
+    this.dht = dht
+    this.store = store
+    this.wakeup = wakeup
+    /** @type {Map<string, BlindPeer>} */
+    this.blindPeers = new Map()
+    /** @type {Map<object, AutobaseTracker>} autobase -> its tracker */
+    this.bases = new Map()
+    /** @type {Map<object, AutobeeTracker>} autobee -> its tracker */
+    this.bees = new Map()
+
+    this.gcWait = gcWait
+    this.relayThrough = relayThrough
+    this.maxBatchMin = maxBatchMin
+    this.maxBatchMax = maxBatchMax
+    this.batchIdleWait = batchIdleWait
+    this.batchMaxWait = batchMaxWait
+    this.backoffResetWait = backoffResetWait
+
+    this.stats = {
+      addCore: 0,
+      addAutobase: 0,
+      addAutobee: 0,
+      addCoresTx: 0
+    }
+
+    this._handshake = {}
+    if (!skipConnectionMetadata) {
+      this._handshake.blindPeeringVersion = version
+      this._handshake.clientName = client?.name
+      this._handshake.clientVersion = client?.version
+      this._handshake.osPlatform = os.platform()
+    }
+    /** @type {Map<BlindPeer, { idleTicks: number, uploaded: number }>} */
+    this._gc = new Map()
+    this._gcTimer = null
+
+    this._onDhtClose = () => this.close()
+    this._onNetworkChange = () => {
+      for (const peer of this.blindPeers.values()) peer.onnetworkchange()
+    }
+    this.dht.on('close', this._onDhtClose)
+    this.dht.on('network-change', this._onNetworkChange)
+  }
+
+  /**
+   * @param {import('hypercore')} core
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addCore(core, blindPeers, { referrer = null, priority = 0 } = {}) {
+    await core.ready()
+    if (core.closing) throw BlindPeeringError.CORE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    await Promise.all(peers.map((peer) => peer.addCore(core, { referrer, priority })))
+  }
+
+  /**
+   * @param {import('autobase')} base
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobase(base, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await base.ready()
+    if (base.closing) throw BlindPeeringError.AUTOBASE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bases.get(base)
+    if (!tracker) {
+      tracker = new AutobaseTracker(this, base)
+      this.bases.set(base, tracker)
+    }
+
+    referrer ??= base.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobase(tracker, { referrer, priority })))
+  }
+
+  /**
+   * @param {import('autobee')} bee
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobee(bee, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await bee.ready()
+    if (bee.closing) throw BlindPeeringError.AUTOBEE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bees.get(bee)
+    if (!tracker) {
+      tracker = new AutobeeTracker(this, bee)
+      this.bees.set(bee, tracker)
+    }
+
+    referrer ??= bee.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobee(tracker, { referrer, priority })))
+  }
+
+  async _close() {
+    this._stopGC()
+    this.dht.off('close', this._onDhtClose)
+    this.dht.off('network-change', this._onNetworkChange)
+    for (const peer of this.blindPeers.values()) {
+      peer.destroy(BlindPeeringError.BLIND_PEERING_CLOSED())
+    }
+    this.blindPeers.clear()
+    this.bases.clear()
+    this.bees.clear()
+    this._gc.clear()
+  }
+
+  async _suspend() {
+    this._stopGC()
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.suspend()))
+  }
+
+  async _resume() {
+    this._startGC()
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.resume()))
+  }
+
+  _addGC(peer) {
+    if (this._gc.has(peer)) return
+    this._gc.set(peer, { idleTicks: 0, uploaded: getBlocksUploadedTo(peer.channel?.stream) })
+    this._startGC()
+  }
+
+  _removeGC(peer) {
+    this._gc.delete(peer)
+    if (!this._gc.size) this._stopGC()
+  }
+
+  _startGC() {
+    if (this._gcTimer || this.closing || this.shouldBeSuspended || !this._gc.size) return
+    this._gcTimer = setInterval(() => this._runGC(), this.gcWait)
+    this._gcTimer.unref()
+  }
+
+  _stopGC() {
+    clearInterval(this._gcTimer)
+    this._gcTimer = null
+  }
+
+  _runGC() {
+    for (const [peer, state] of this._gc) {
+      const uploaded = getBlocksUploadedTo(peer.channel?.stream)
+      if (uploaded !== state.uploaded) {
+        state.uploaded = uploaded
+        state.idleTicks = 0
+      } else if (++state.idleTicks >= 3) {
+        this._removeGC(peer)
+        this.blindPeers.delete(peer.key)
+        peer.destroy()
+      }
+    }
+  }
+
+  /**
+   * @param {Array<Buffer>} blindPeers HyperDHTAddress encoded buffers
+   * @returns {Array<BlindPeer>}
+   */
+  _getBlindPeers(blindPeers) {
+    const keys = blindPeers.map((address) =>
+      b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
+    )
+
+    return keys.map((key, i) => {
+      let peer = this.blindPeers.get(key)
+      if (peer) return peer
+      peer = new BlindPeer(this, key, blindPeers[i])
+      this.blindPeers.set(key, peer)
+      return peer
+    })
+  }
+}
+
+function getBlocksUploadedTo(stream) {
+  if (!stream?.userData) return 0
+  let uploadedTotal = 0
+
+  for (const ch of stream.userData) {
+    if (ch.protocol !== 'hypercore/alpha') continue
+    uploadedTotal += ch.userData?.stats?.wireData?.tx ?? 0
+  }
+
+  return uploadedTotal
+}
+
+module.exports = BlindPeering

@@ -1,16 +1,19 @@
-const BlindPeerMuxer = require('blind-peer-muxer')
 const b4a = require('b4a')
 const HyperDHTAddress = require('hyperdht-address')
-const safetyCatch = require('safety-catch')
-const Backoff = require('./lib/backoff.js')
 const os = require('os')
+const SuspendResource = require('suspend-resource')
 const { version } = require('./package.json')
-const rrp = require('resolve-reject-promise')
-const DEFAULT_BACKOFF = [
-  0, 1000, 1000, 1000, 2000, 2000, 3000, 3000, 5000, 5000, 15000, 30000, 60000
-]
+const BlindPeer = require('./lib/blind-peer.js')
+const AutobaseTracker = require('./lib/autobase.js')
+const AutobeeTracker = require('./lib/autobee.js')
+const BlindPeeringError = require('./lib/errors.js')
 
-class BlindPeering {
+const MAX_BATCH_MIN = 3
+const MAX_BATCH_MAX = 9
+const BATCH_IDLE_WAIT = 2000
+const BATCH_MAX_WAIT = 10_000
+
+class BlindPeering extends SuspendResource {
   /**
    * @param {import('hyperdht')} dht
    * @param {import('corestore')} store
@@ -21,25 +24,39 @@ class BlindPeering {
       wakeup = null,
       gcWait = 2000,
       relayThrough = null,
+      maxBatchMin = MAX_BATCH_MIN,
+      maxBatchMax = MAX_BATCH_MAX,
+      batchIdleWait = BATCH_IDLE_WAIT,
+      batchMaxWait = BATCH_MAX_WAIT,
       backoffResetWait = 10000,
       client = null,
       skipConnectionMetadata = false
     } = opts
 
+    super({ suspended })
+
     this.dht = dht
     this.store = store
-    this.suspended = suspended
-    this.closed = false
     this.wakeup = wakeup
     /** @type {Map<string, BlindPeer>} */
     this.blindPeers = new Map()
+    /** @type {Map<object, AutobaseTracker>} autobase -> its tracker */
+    this.bases = new Map()
+    /** @type {Map<object, AutobeeTracker>} autobee -> its tracker */
+    this.bees = new Map()
 
     this.gcWait = gcWait
     this.relayThrough = relayThrough
+    this.maxBatchMin = maxBatchMin
+    this.maxBatchMax = maxBatchMax
+    this.batchIdleWait = batchIdleWait
+    this.batchMaxWait = batchMaxWait
     this.backoffResetWait = backoffResetWait
 
     this.stats = {
       addCore: 0,
+      addAutobase: 0,
+      addAutobee: 0,
       addCoresTx: 0
     }
 
@@ -53,74 +70,113 @@ class BlindPeering {
     /** @type {Map<BlindPeer, { idleTicks: number, uploaded: number }>} */
     this._gc = new Map()
     this._gcTimer = null
-    this._runGCBound = this._runGC.bind(this)
 
     this._onDhtClose = () => this.close()
+    this._onNetworkChange = () => {
+      for (const peer of this.blindPeers.values()) peer.onnetworkchange()
+    }
     this.dht.on('close', this._onDhtClose)
+    this.dht.on('network-change', this._onNetworkChange)
   }
 
   /**
    * @param {import('hypercore')} core
    * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
    */
-  async addCore(core, blindPeers, { referrer = null, priority = undefined } = {}) {
-    const keys = this._getBlindPeerKeys(blindPeers)
-
+  async addCore(core, blindPeers, { referrer = null, priority = 0 } = {}) {
     await core.ready()
-    if (core.closing) return Promise.reject('Core closed')
-    if (this.closed) return Promise.reject('BlindPeering closed')
+    if (core.closing) throw BlindPeeringError.CORE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
-    const peers = keys.map((x) => this._getBlindPeer(x))
-    try {
-      await Promise.all(peers.map((peer) => peer.addCore(core, { referrer, priority })))
-    } catch (err) {
-      const publicKey = b4a.toString(core.key, 'hex')
-      for (const peer of peers) peer.cores.get(publicKey)?.destroy(err)
-      throw err
+    const peers = this._getBlindPeers(blindPeers)
+    await Promise.all(peers.map((peer) => peer.addCore(core, { referrer, priority })))
+  }
+
+  /**
+   * @param {import('autobase')} base
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobase(base, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await base.ready()
+    if (base.closing) throw BlindPeeringError.AUTOBASE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bases.get(base)
+    if (!tracker) {
+      tracker = new AutobaseTracker(this, base)
+      this.bases.set(base, tracker)
     }
+
+    referrer ??= base.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobase(tracker, { referrer, priority })))
   }
 
-  close() {
-    if (this.closed) return
+  /**
+   * @param {import('autobee')} bee
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobee(bee, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await bee.ready()
+    if (bee.closing) throw BlindPeeringError.AUTOBEE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bees.get(bee)
+    if (!tracker) {
+      tracker = new AutobeeTracker(this, bee)
+      this.bees.set(bee, tracker)
+    }
+
+    referrer ??= bee.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobee(tracker, { referrer, priority })))
+  }
+
+  async _close() {
     this._stopGC()
-    this._gc = new Map()
     this.dht.off('close', this._onDhtClose)
-    for (const peer of this.blindPeers.values()) peer.destroy('BlindPeering was closed')
-    this.closed = true
-    return Promise.resolve() // atm nothing async but keep signature
+    this.dht.off('network-change', this._onNetworkChange)
+    for (const peer of this.blindPeers.values()) {
+      peer.destroy(BlindPeeringError.BLIND_PEERING_CLOSED())
+    }
+    this.blindPeers.clear()
+    this.bases.clear()
+    this.bees.clear()
+    this._gc.clear()
   }
 
-  suspend() {
-    this.suspended = true
+  async _suspend() {
     this._stopGC()
-    return Promise.all([...this.blindPeers.values()].map((peer) => peer.suspend()))
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.suspend()))
   }
 
-  resume() {
-    this.suspended = false
-    if (this._gc.size) this._startGC()
-    return Promise.all([...this.blindPeers.values()].map((peer) => peer.resume()))
+  async _resume() {
+    this._startGC()
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.resume()))
   }
 
   _addGC(peer) {
     if (this._gc.has(peer)) return
     this._gc.set(peer, { idleTicks: 0, uploaded: getBlocksUploadedTo(peer.channel?.stream) })
-    if (!this.suspended) this._startGC()
+    this._startGC()
   }
 
   _removeGC(peer) {
     this._gc.delete(peer)
-    if (this._gc.size === 0) this._stopGC()
+    if (!this._gc.size) this._stopGC()
   }
 
   _startGC() {
-    if (this._gcTimer) return
-    this._gcTimer = setInterval(this._runGCBound, this.gcWait)
-    if (this._gcTimer.unref) this._gcTimer.unref()
+    if (this._gcTimer || this.closing || this.shouldBeSuspended || !this._gc.size) return
+    this._gcTimer = setInterval(() => this._runGC(), this.gcWait)
+    this._gcTimer.unref()
   }
 
   _stopGC() {
-    if (!this._gcTimer) return
     clearInterval(this._gcTimer)
     this._gcTimer = null
   }
@@ -134,262 +190,40 @@ class BlindPeering {
       } else if (++state.idleTicks >= 3) {
         this._removeGC(peer)
         this.blindPeers.delete(peer.key)
-        peer.destroy('Garbage collected')
+        peer.destroy()
       }
     }
   }
 
   /**
-   * @returns {BlindPeer}
+   * @param {Array<Buffer>} blindPeers HyperDHTAddress encoded buffers
+   * @returns {Array<BlindPeer>}
    */
-  _getBlindPeer(decodedBlindPeer) {
-    let peer = this.blindPeers.get(decodedBlindPeer.key)
-    if (peer) return peer
-    peer = new BlindPeer(this, decodedBlindPeer.key, decodedBlindPeer.encodedKey, {
-      backoffResetWait: this.backoffResetWait
+  _getBlindPeers(blindPeers) {
+    const keys = blindPeers.map((address) =>
+      b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
+    )
+
+    return keys.map((key, i) => {
+      let peer = this.blindPeers.get(key)
+      if (peer) return peer
+      peer = new BlindPeer(this, key, blindPeers[i])
+      this.blindPeers.set(key, peer)
+      return peer
     })
-    this.blindPeers.set(decodedBlindPeer.key, peer)
-    return peer
   }
-
-  _getBlindPeerKeys(blindPeers) {
-    return blindPeers.map((encodedKey) => ({
-      key: b4a.toString(HyperDHTAddress.decode(encodedKey).key, 'hex'),
-      encodedKey
-    }))
-  }
-}
-
-class BlindPeer {
-  /**
-   * @param {BlindPeering} peering
-   */
-  constructor(peering, key, encodedAddress, { backoffResetWait }) {
-    this.peering = peering
-    this.key = key
-    this.encodedAddress = encodedAddress
-    this.connects = 0
-    this.cores = new Map()
-
-    this.channel = null
-    this.socket = null
-    this.connected = false
-    this.connecting = null
-    this.suspended = peering.suspended
-    this.destroyed = false
-    this.backoff = new Backoff(DEFAULT_BACKOFF)
-    this.backoffResetWait = backoffResetWait
-  }
-
-  async addCore(core, { referrer, priority }) {
-    const publicKey = b4a.toString(core.key, 'hex')
-    const current = this.cores.get(publicKey)
-    if (current) return await current.sending.promise
-
-    this.peering.stats.addCore++
-
-    const info = {
-      core: core.session({ weak: true }),
-      args: { priority, referrer },
-      sending: { ...rrp(), connection: -1 },
-      response: null, // { connection, length, activated } of the latest response
-      retry: new Backoff(DEFAULT_BACKOFF),
-      destroyed: false,
-      destroy: (reason) => {
-        if (info.destroyed) return
-        info.destroyed = true
-        info.retry.destroy()
-        info.sending.reject(reason)
-        this.cores.delete(publicKey)
-        info.core.off('close', onclose)
-        info.core.close().catch(safetyCatch)
-        this._updateGC()
-      }
-    }
-    info.sending.promise.catch(noop)
-
-    const onclose = () => info.destroy('core closed')
-    info.core.on('close', onclose)
-
-    this.cores.set(publicKey, info)
-    this._updateGC()
-
-    this._backgroundConnect()
-    if (this.connected) this._flushCore(info)
-
-    return await info.sending.promise
-  }
-
-  async suspend() {
-    if (this.suspended) return
-    this.suspended = true
-    this.backoff.destroy()
-    if (this.channel) this.channel.close()
-    if (this.socket) this.socket.destroy()
-    if (this.connecting) await this.connecting
-  }
-
-  async resume() {
-    if (!this.suspended) return
-    this.suspended = false
-    this.backoff = new Backoff(DEFAULT_BACKOFF)
-    if (this.cores.size) this._backgroundConnect()
-  }
-
-  async connect() {
-    if (this.connecting) return this.connecting
-    if (this.connected || !this._active()) return
-
-    this.connecting = this._connect()
-
-    try {
-      await this.connecting
-    } finally {
-      this.connecting = null
-    }
-  }
-
-  _backgroundConnect() {
-    this.connect().catch(safetyCatch)
-  }
-
-  _active() {
-    return !this.destroyed && !this.suspended && this.hasRef()
-  }
-
-  hasRef() {
-    return this.cores.size > 0
-  }
-
-  _updateGC() {
-    if (this.destroyed) return
-    if (this.hasRef()) this.peering._removeGC(this)
-    else this.peering._addGC(this)
-  }
-
-  async _connect() {
-    this.connects++
-
-    while (this._active()) {
-      await this.backoff.run()
-      if (!this._active()) break
-
-      const socket = this.peering.dht.connect(this.encodedAddress, {
-        relayThrough: this.peering.relayThrough
-      })
-
-      const channel = new BlindPeerMuxer(socket, {
-        handshake: this.peering._handshake,
-        onclose: () => {
-          const connected = this.connected
-          socket.destroy()
-          this.connected = false
-          if (connected && this._active()) this._backgroundConnect()
-        }
-      })
-
-      this.socket = socket
-      this.channel = channel
-      this.peering.store.replicate(socket)
-      this.peering.wakeup?.addStream(socket)
-
-      await socket.opened
-
-      // check if all is good
-      if (!socket.destroying && !socket.destroyed) {
-        this.connected = true
-        break
-      }
-    }
-
-    if (!this.connected || !this._active()) {
-      this.connected = false
-      if (this.channel) this.channel.close()
-      return
-    }
-
-    const connectAttempt = this.connects
-    setTimeout(() => {
-      if (this.destroyed) return
-      const stayedConnected = connectAttempt === this.connects
-      if (stayedConnected) this.backoff.reset() // Otherwise the connection probably errored, so avoid reconnect loop
-    }, this.backoffResetWait).unref()
-
-    this._flush()
-  }
-
-  async _flushCore(info) {
-    const connection = this.connects
-    try {
-      const coresMessage = {
-        ...info.args,
-        cores: [{ key: info.core.key, length: info.core.length }]
-      }
-      info.sending.connection = connection
-      const response = await this._requestAddCores(coresMessage)
-      // response from an old connection, the new one re-sends
-      if (connection !== this.connects) return
-
-      const entry = response.cores.find((c) => b4a.equals(c.key, info.core.key))
-      info.response = { connection, length: entry.length, activated: entry.activated }
-      info.retry.reset()
-      info.sending.resolve()
-    } catch (err) {
-      if (info.destroyed) return
-      if (connection !== this.connects || this.suspended) {
-        // failed due to underlying connection changing or suspending
-        // so we do not reject, it will try again on new connection
-        return
-      }
-      if (isRecoverable(err)) {
-        await info.retry.run()
-        // a reconnect in the meantime already re-sent it
-        if (info.destroyed || !this.connected || connection !== this.connects) return
-        this._flushCore(info)
-        return
-      }
-      info.destroy(err)
-    }
-  }
-
-  async _requestAddCores(message) {
-    this.peering.stats.addCoresTx++
-    return await this.channel.requestAddCores(message)
-  }
-
-  _flush() {
-    if (!this.connected) return
-
-    this.channel.cork()
-    for (const info of this.cores.values()) {
-      if (info.sending.connection !== this.connects) this._flushCore(info)
-    }
-    this.channel.uncork()
-  }
-
-  destroy(reason) {
-    this.destroyed = true
-    for (const info of this.cores.values()) info.destroy(reason)
-    this.backoff.destroy()
-    if (this.channel) this.channel.close()
-    if (this.socket) this.socket.destroy()
-  }
-}
-
-function isRecoverable(err) {
-  return err?.code === 'RATE_LIMITED' || err?.code === 'REQUEST_TIMEOUT'
 }
 
 function getBlocksUploadedTo(stream) {
-  if (!stream || !stream.userData) return 0
+  if (!stream?.userData) return 0
   let uploadedTotal = 0
+
   for (const ch of stream.userData) {
-    if (!ch || !ch.userData || !ch.userData.wireData) continue
-    uploadedTotal += ch.userData.stats.wireData.tx
+    if (ch.protocol !== 'hypercore/alpha') continue
+    uploadedTotal += ch.userData?.stats?.wireData?.tx ?? 0
   }
+
   return uploadedTotal
 }
-
-function noop() {}
 
 module.exports = BlindPeering
