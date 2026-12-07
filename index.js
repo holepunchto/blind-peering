@@ -1,9 +1,11 @@
 const b4a = require('b4a')
 const HyperDHTAddress = require('hyperdht-address')
 const os = require('os')
+const safetyCatch = require('safety-catch')
 const SuspendResource = require('suspend-resource')
 const { version } = require('./package.json')
 const BlindPeer = require('./lib/blind-peer.js')
+const CoreTracker = require('./lib/core.js')
 const AutobaseTracker = require('./lib/autobase.js')
 const AutobeeTracker = require('./lib/autobee.js')
 const BlindPeeringError = require('./lib/errors.js')
@@ -40,9 +42,11 @@ class BlindPeering extends SuspendResource {
     this.wakeup = wakeup
     /** @type {Map<string, BlindPeer>} */
     this.blindPeers = new Map()
-    /** @type {Map<object, AutobaseTracker>} autobase -> its tracker */
+    /** @type {Map<string, CoreTracker>} */
+    this.cores = new Map()
+    /** @type {Map<object, AutobaseTracker>} */
     this.bases = new Map()
-    /** @type {Map<object, AutobeeTracker>} autobee -> its tracker */
+    /** @type {Map<object, AutobeeTracker>} */
     this.bees = new Map()
 
     this.gcWait = gcWait
@@ -89,7 +93,20 @@ class BlindPeering extends SuspendResource {
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
     const peers = this._getBlindPeers(blindPeers)
-    await Promise.all(peers.map((peer) => peer.addCore(core, { referrer, priority })))
+    if (peers.length === 0) return
+
+    const key = b4a.toString(core.key, 'hex')
+    let tracker = this.cores.get(key)
+    if (!tracker) {
+      tracker = new CoreTracker(this, core)
+      this.cores.set(key, tracker)
+    }
+
+    await Promise.all(peers.map((peer) => peer.addCore(tracker, { referrer, priority })))
+  }
+
+  addCoreBackground(core, blindPeers, opts) {
+    this.addCore(core, blindPeers, opts).catch(safetyCatch)
   }
 
   /**
@@ -114,6 +131,10 @@ class BlindPeering extends SuspendResource {
     await Promise.all(peers.map((peer) => peer.addAutobase(tracker, { referrer, priority })))
   }
 
+  addAutobaseBackground(base, blindPeers, opts) {
+    this.addAutobase(base, blindPeers, opts).catch(safetyCatch)
+  }
+
   /**
    * @param {import('autobee')} bee
    * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
@@ -136,6 +157,10 @@ class BlindPeering extends SuspendResource {
     await Promise.all(peers.map((peer) => peer.addAutobee(tracker, { referrer, priority })))
   }
 
+  addAutobeeBackground(bee, blindPeers, opts) {
+    this.addAutobee(bee, blindPeers, opts).catch(safetyCatch)
+  }
+
   async _close() {
     this._stopGC()
     this.dht.off('close', this._onDhtClose)
@@ -144,6 +169,7 @@ class BlindPeering extends SuspendResource {
       peer.destroy(BlindPeeringError.BLIND_PEERING_CLOSED())
     }
     this.blindPeers.clear()
+    this.cores.clear()
     this.bases.clear()
     this.bees.clear()
     this._gc.clear()
