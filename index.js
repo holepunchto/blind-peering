@@ -113,7 +113,7 @@ class BlindPeering extends SuspendResource {
 
   /**
    * @param {import('hypercore')} core
-   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
   async addCore(core, blindPeers, { referrer = null, priority = 0 } = {}) {
     await core.ready()
@@ -139,7 +139,7 @@ class BlindPeering extends SuspendResource {
 
   /**
    * @param {import('autobase')} base
-   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
   async addAutobase(base, blindPeers, { referrer = null, priority = 1 } = {}) {
     await base.ready()
@@ -165,7 +165,7 @@ class BlindPeering extends SuspendResource {
 
   /**
    * @param {import('autobee')} bee
-   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
   async addAutobee(bee, blindPeers, { referrer = null, priority = 1 } = {}) {
     await bee.ready()
@@ -191,7 +191,7 @@ class BlindPeering extends SuspendResource {
 
   /**
    * @param {import('hypercore')} core
-   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
   async sendNotification(
     core,
@@ -335,7 +335,7 @@ class BlindPeering extends SuspendResource {
   }
 
   /**
-   * @param {Array<Buffer>} blindPeers HyperDHTAddress encoded buffers
+   * @param {Array<Uint8Array>} blindPeers HyperDHTAddress encoded buffers
    * @returns {Array<BlindPeer>}
    */
   _getBlindPeers(blindPeers) {

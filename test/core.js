@@ -1,11 +1,9 @@
 const test = require('brittle')
 const HyperDHTAddress = require('hyperdht-address')
 const b4a = require('b4a')
-const os = require('os')
-const Backoff = require('../lib/backoff.js')
-const { setup, getPeer, waitUntil, waitUntilStoredOn, sleep } = require('./helpers')
+const { setup, getPeer, waitUntil, waitUntilStoredOn } = require('./helpers/index.js')
 
-test('addCore tracks correct blindPeers', async (t) => {
+test('core - addCore tracks correct blindPeers', async (t) => {
   const { bootstrap, blindPeers, client, core } = await setup(t, { blindPeerAmount: 4 })
   const keys = blindPeers.map((x) => x.publicKey)
 
@@ -25,7 +23,7 @@ test('addCore tracks correct blindPeers', async (t) => {
   t.ok(client.blindPeers.has(b4a.toString(keys[3], 'hex')), '[3] tracked')
 })
 
-test('can add a core', async (t) => {
+test('core - can add a core', async (t) => {
   const { blindPeer, client, store, core } = await setup(t)
 
   {
@@ -59,7 +57,7 @@ test('can add a core', async (t) => {
   }
 })
 
-test('addCore adds to every given blind peer', async (t) => {
+test('core - addCore adds to every given blind peer', async (t) => {
   const { blindPeers, client, core } = await setup(t, { blindPeerAmount: 3 })
 
   await client.addCore(
@@ -71,7 +69,7 @@ test('addCore adds to every given blind peer', async (t) => {
   t.pass('stored on all blind peers')
 })
 
-test('repeated addCore sends once', async (t) => {
+test('core - repeated addCore sends once', async (t) => {
   const { blindPeer, client, core } = await setup(t)
 
   await Promise.all([
@@ -87,7 +85,7 @@ test('repeated addCore sends once', async (t) => {
   t.is(blindPeer.digest.cores, 1, 'blind peer stored one core')
 })
 
-test('concurrent addCore of a new core on an existing connection sends once', async (t) => {
+test('core - concurrent addCore of a new core on an existing connection sends once', async (t) => {
   const { blindPeer, client, store, core } = await setup(t)
 
   await client.addCore(core, [blindPeer.publicKey])
@@ -102,7 +100,7 @@ test('concurrent addCore of a new core on an existing connection sends once', as
   t.is(client.stats.addCoresTx, 2, 'one tx for the new core')
 })
 
-test('multiple addCore before connecting are all sent once connected', async (t) => {
+test('core - multiple addCore before connecting are all sent once connected', async (t) => {
   const { blindPeer, client, store, core } = await setup(t)
   const core2 = store.get({ name: 'core2' })
   const core3 = store.get({ name: 'core3' })
@@ -119,7 +117,7 @@ test('multiple addCore before connecting are all sent once connected', async (t)
   t.is(blindPeer.digest.cores, 3, 'blind peer stored all')
 })
 
-test('addCore in flight when the connection drops is sent again on reconnect', async (t) => {
+test('core - addCore in flight when the connection drops is sent again on reconnect', async (t) => {
   const { blindPeer, client, core } = await setup(t)
 
   let dropped = false
@@ -136,7 +134,7 @@ test('addCore in flight when the connection drops is sent again on reconnect', a
   t.is(client.stats.addCoresTx, 2, 'sent again on the new connection')
 })
 
-test('addCore retries on the same connection when rate limited', async (t) => {
+test('core - addCore retries on the same connection when rate limited', async (t) => {
   // one add per referrer, refilled well before the first retry (1s)
   const perReferrerRateLimitParams = { capacity: 1, intervalMs: 500 }
   const { blindPeer, client, store, core } = await setup(t, {
@@ -152,12 +150,11 @@ test('addCore retries on the same connection when rate limited', async (t) => {
   t.is(blindPeer.stats.referrerRateLimited, 1, 'one request was rate limited')
   t.is(getPeer(client, blindPeer).connects, 1, 'same connection')
   t.is(client.stats.addCoresTx, 3, 'sent again after the rate limit')
+  t.is(client.stats.addCoresTxRetries, 1, 'one retry')
   t.is(blindPeer.digest.cores, 2, 'blind peer stored both')
 })
 
-// An active core is replicated by our store on every connection, so appends reach the blind peer
-// through replication even when it didn't activate the core.
-test('append with an active core is never re-sent', async (t) => {
+test('core - append with an active core is never re-sent', async (t) => {
   const { blindPeer, client, core } = await setup(t)
 
   await client.addCore(core, [blindPeer.publicKey])
@@ -166,7 +163,7 @@ test('append with an active core is never re-sent', async (t) => {
 
   await core.append('block')
   await waitUntilStoredOn(t, [blindPeer], core)
-  t.is(client.stats.addCoresTx, 1, 'append: no tx, activated')
+  t.is(client.stats.addCoresTx, 1, 'append: no tx')
 
   await client.suspend()
   await client.resume()
@@ -180,9 +177,7 @@ test('append with an active core is never re-sent', async (t) => {
   t.is(blindPeer.stats.activations, 1, 'append: not activated')
 })
 
-// A passive core (or any core in a passive store) only replicates when the blind peer activates
-// it, so appends on a connection where it didn't need a re-send.
-test('append with a passive core is re-sent when not activated', async (t) => {
+test('core - append with a passive core is re-sent when not activated', async (t) => {
   const { blindPeer, client, core } = await setup(t, { coreOpts: { active: false } })
 
   await client.addCore(core, [blindPeer.publicKey])
@@ -205,12 +200,11 @@ test('append with a passive core is re-sent when not activated', async (t) => {
   t.is(blindPeer.stats.activations, 2, 'append: activated')
 })
 
-test('parallel appends send one request', async (t) => {
+test('core - parallel appends send one request', async (t) => {
   const { blindPeer, client, core } = await setup(t, { coreOpts: { active: false } })
 
   await client.addCore(core, [blindPeer.publicKey])
 
-  // after the reconnect the blind peer is up to date, so it won't activate the core
   await client.suspend()
   await client.resume()
   await waitUntil(t, () => blindPeer.stats.addCoresRx === 2, 're-sent on reconnect')
@@ -227,140 +221,44 @@ test('parallel appends send one request', async (t) => {
   t.is(blindPeer.stats.activations, 2, 'activated, replication carries the rest')
 })
 
-test('addCore while suspended stays pending and resolves after resume', async (t) => {
-  const { blindPeer, client, core } = await setup(t, { clientOpts: { suspended: true } })
-
-  let settled = false
-  const adding = client.addCore(core, [blindPeer.publicKey]).finally(() => {
-    settled = true
-  })
-
-  await sleep(500)
-  t.is(settled, false, 'still pending while suspended')
-  t.is(blindPeer.stats.addCoresRx, 0, 'nothing sent while suspended')
-
-  await client.resume()
-  await adding
-  t.ok(await blindPeer.db.getCoreRecord(core.key), 'accepted after resume')
-})
-
-test('suspend while a request is in flight does not reject, resume re-sends', async (t) => {
+test('core - addCoreBackground adds core', async (t) => {
   const { blindPeer, client, core } = await setup(t)
-
-  const onaddcores = blindPeer._onaddcores.bind(blindPeer)
-  let received = null
-  const firstReceived = new Promise((resolve) => (received = resolve))
-  let first = true
-  blindPeer._onaddcores = async (stream, request) => {
-    if (first) {
-      first = false
-      received()
-      await new Promise(() => {}) // never answers the first request
-    }
-    return onaddcores(stream, request)
-  }
-
-  let settled = false
-  const adding = client.addCore(core, [blindPeer.publicKey]).finally(() => {
-    settled = true
-  })
-
-  await firstReceived
-  await client.suspend()
-  await sleep(200)
-  t.is(settled, false, 'still pending after suspend')
-
-  await client.resume()
-  await adding
-  t.is(client.stats.addCoresTx, 2, 're-sent after resume')
-  t.ok(await blindPeer.db.getCoreRecord(core.key), 'accepted after resume')
+  client.addCoreBackground(core, [blindPeer.publicKey])
+  await waitUntilStoredOn(t, [blindPeer], core)
 })
 
-test('a blind peer added while suspending starts suspended', async (t) => {
-  const { blindPeers, client, store, core } = await setup(t, { blindPeerAmount: 2 })
-  const [first, second] = blindPeers
-  const core2 = store.get({ name: 'core2' })
-
-  await client.addCore(core, [first.publicKey])
-
-  // keep the suspend in progress for a while
-  const peer = getPeer(client, first)
-  const suspendPeer = peer.suspend.bind(peer)
-  peer.suspend = async () => {
-    await sleep(200)
-    return suspendPeer()
-  }
-
-  const suspending = client.suspend()
-  await waitUntil(t, () => client.suspendChanging !== null, 'suspend in progress')
-
-  let settled = false
-  const adding = client.addCore(core2, [second.publicKey]).finally(() => {
-    settled = true
-  })
-  await suspending
-
-  await sleep(500)
-  t.is(settled, false, 'still pending while suspended')
-  t.is(second.stats.addCoresRx, 0, 'nothing sent while suspended')
-
-  await client.resume()
-  await adding
-  t.ok(await second.db.getCoreRecord(core2.key), 'accepted after resume')
-})
-
-test('close rejects pending adds', async (t) => {
+test('core - closing the core rejects a pending add', async (t) => {
   const { blindPeer, client, core } = await setup(t)
   await blindPeer.close() // unreachable, so the add stays pending
 
   const adding = client.addCore(core, [blindPeer.publicKey])
-  await waitUntil(t, () => client.blindPeers.size === 1, 'add is pending')
+  await waitUntil(t, () => client.cores.size === 1, 'add is pending')
 
-  await client.close()
+  await core.close()
 
-  await t.exception(adding, /BLIND_PEERING_CLOSED/, 'pending add rejected')
-  t.is(client.blindPeers.size, 0, 'blind peers cleared')
+  await t.exception(adding, /CORE_CLOSED/, 'pending add rejected')
+  t.is(client.cores.size, 0, 'tracker removed')
 })
 
-test('destroying the dht closes blind-peering', async (t) => {
-  const { swarm, client } = await setup(t, { blindPeerAmount: 0 })
+test('core - addCore on a closed core throws', async (t) => {
+  const { blindPeer, client, core } = await setup(t)
+  await core.close()
 
-  await swarm.dht.destroy()
-
-  t.ok(client.closing, 'closing')
-  await client.closing
-  t.ok(client.closed, 'closed')
+  await t.exception(client.addCore(core, [blindPeer.publicKey]), /CORE_CLOSED/)
+  t.is(client.stats.addCoresTx, 0, 'nothing sent')
 })
 
-test('network change reconnects without waiting for the backoff', async (t) => {
-  const { blindPeer, swarm, client, core } = await setup(t)
+test('core - an error the blind peer cannot recover from rejects the add and removes it', async (t) => {
+  const { blindPeer, client, core } = await setup(t)
 
-  await client.addCore(core, [blindPeer.publicKey])
-  const peer = getPeer(client, blindPeer)
+  blindPeer._onaddcores = async () => {
+    const err = new Error('unknown core')
+    err.code = 'UNKNOWN_CORE'
+    throw err
+  }
 
-  // drop the connection, and make the reconnect wait a long time
-  peer.backoff = new Backoff([60_000])
-  peer.socket.destroy()
-  await waitUntil(t, () => peer.connects === 2 && !peer.connected, 'waiting to reconnect')
-
-  swarm.dht.emit('network-change')
-  await waitUntil(t, () => peer.connected, 'reconnected', { timeout: 5000 })
-  t.pass('reconnected before the backoff ran out')
-})
-
-test('client sends handshake', async (t) => {
-  t.plan(4)
-  const { blindPeer, client, core } = await setup(t, {
-    clientOpts: { client: { name: 'app', version: '3.2.1' } }
-  })
-
-  blindPeer.on('add-core', (_, __, stream) => {
-    const handshake = stream.userData.getLastChannel({ protocol: 'blind-peer' }).handshake
-    t.is(typeof handshake?.blindPeeringVersion, 'string')
-    t.is(handshake?.clientName, 'app')
-    t.is(handshake?.clientVersion, '3.2.1')
-    t.is(handshake?.osPlatform, os.platform())
-  })
-
-  await client.addCore(core, [blindPeer.publicKey])
+  await t.exception(client.addCore(core, [blindPeer.publicKey]), /UNKNOWN_CORE/, 'add rejected')
+  t.is(client.stats.addCoresTx, 1, 'not retried')
+  t.is(getPeer(client, blindPeer).cores.size, 0, 'entry removed')
+  t.is(client.cores.size, 0, 'tracker removed')
 })

@@ -13,7 +13,7 @@ const {
   sleep
 } = require('./helpers')
 
-test('addAutobase resolves once the writer and view batches are accepted', async (t) => {
+test('autobase - addAutobase resolves once the writer and view batches are accepted', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
 
   await client.addAutobase(base, [blindPeer.publicKey])
@@ -33,7 +33,7 @@ test('addAutobase resolves once the writer and view batches are accepted', async
   }
 })
 
-test('addAutobase sends the given referrer and priority', async (t) => {
+test('autobase - addAutobase sends the given referrer and priority', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
   const referrer = b4a.alloc(32, 1)
 
@@ -44,7 +44,7 @@ test('addAutobase sends the given referrer and priority', async (t) => {
   t.is(writer.priority, 2, 'priority sent')
 })
 
-test('addAutobase to several blind peers shares one tracker', async (t) => {
+test('autobase - addAutobase to several blind peers shares one tracker', async (t) => {
   const { bootstrap } = await getTestnet(t)
   const blindPeers = await initBlindPeers(t, bootstrap, 2)
   const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
@@ -63,7 +63,7 @@ test('addAutobase to several blind peers shares one tracker', async (t) => {
   }
 })
 
-test('addAutobase again sends nothing', async (t) => {
+test('autobase - addAutobase again sends nothing', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
 
   await client.addAutobase(base, [blindPeer.publicKey])
@@ -75,7 +75,7 @@ test('addAutobase again sends nothing', async (t) => {
   t.is((await blindPeer.db.getCoreRecord(base.local.key)).priority, 1, 'first args kept')
 })
 
-test('each blind peer gets the referrer and priority it was added with', async (t) => {
+test('autobase - each blind peer gets the referrer and priority it was added with', async (t) => {
   const { bootstrap } = await getTestnet(t)
   const [first, second] = await initBlindPeers(t, bootstrap, 2)
   const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
@@ -94,7 +94,7 @@ test('each blind peer gets the referrer and priority it was added with', async (
   t.alike(two.referrer, referrer, 'second blind peer: its own referrer')
 })
 
-test('addAutobase with no blind peers does nothing', async (t) => {
+test('autobase - addAutobase with no blind peers does nothing', async (t) => {
   const { client, base } = await setupAutobase(t)
 
   await client.addAutobase(base, [])
@@ -103,7 +103,7 @@ test('addAutobase with no blind peers does nothing', async (t) => {
   t.is(client.stats.addAutobase, 0, 'no autobase')
 })
 
-test('closing the autobase rejects a pending add and removes it', async (t) => {
+test('autobase - closing the autobase rejects a pending add and removes it', async (t) => {
   const { client, base } = await setupAutobase(t)
 
   const adding = client.addAutobase(base, [crypto.keyPair().publicKey]) // unreachable
@@ -113,10 +113,12 @@ test('closing the autobase rejects a pending add and removes it', async (t) => {
 
   await t.exception(adding, /AUTOBASE_CLOSED/, 'pending add rejected')
   t.is(client.bases.size, 0, 'tracker removed')
+  t.is(client.stats.autobaseTrackersCreated, 1, 'tracker created')
+  t.is(client.stats.autobaseTrackersDestroyed, 1, 'tracker destroyed')
   t.is([...client.blindPeers.values()][0].bases.size, 0, 'entry removed')
 })
 
-test('addAutobase on a closed autobase throws', async (t) => {
+test('autobase - addAutobase on a closed autobase throws', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
   await base.close()
 
@@ -124,7 +126,7 @@ test('addAutobase on a closed autobase throws', async (t) => {
   t.is(client.bases.size, 0, 'no tracker')
 })
 
-test('close rejects a pending add', async (t) => {
+test('autobase - close rejects a pending add', async (t) => {
   const { client, base } = await setupAutobase(t)
 
   const adding = client.addAutobase(base, [crypto.keyPair().publicKey]) // unreachable
@@ -136,7 +138,7 @@ test('close rejects a pending add', async (t) => {
   t.is(client.bases.size, 0, 'trackers cleared')
 })
 
-test('addAutobase in flight when the connection drops is sent again on reconnect', async (t) => {
+test('autobase - addAutobase in flight when the connection drops is sent again on reconnect', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
 
   let dropped = false
@@ -154,7 +156,7 @@ test('addAutobase in flight when the connection drops is sent again on reconnect
   t.ok(await blindPeer.db.getCoreRecord(base.local.key), 'writer accepted')
 })
 
-test('autobase is sent again on reconnect after it was accepted', async (t) => {
+test('autobase - autobase is sent again on reconnect after it was accepted', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
 
   await client.addAutobase(base, [blindPeer.publicKey])
@@ -168,7 +170,7 @@ test('autobase is sent again on reconnect after it was accepted', async (t) => {
   t.pass('re-sent')
 })
 
-test('a rate limited writer batch is retried on the same connection', async (t) => {
+test('autobase - a rate limited writer batch is retried on the same connection', async (t) => {
   // one add per referrer, refilled well before the first retry (1s)
   const perReferrerRateLimitParams = { capacity: 1, intervalMs: 500 }
   const { bootstrap } = await getTestnet(t)
@@ -188,11 +190,12 @@ test('a rate limited writer batch is retried on the same connection', async (t) 
   ])
 
   t.is(blindPeer.stats.referrerRateLimited, 1, 'one writer batch was rate limited')
+  t.is(client.stats.addCoresTxRetries + client2.stats.addCoresTxRetries, 1, 'one retry')
   t.ok(await blindPeer.db.getCoreRecord(base.local.key), 'first writer accepted')
   t.ok(await blindPeer.db.getCoreRecord(base2.local.key), 'second writer accepted')
 })
 
-test('addAutobase while suspended stays pending and resolves after resume', async (t) => {
+test('autobase - addAutobase while suspended stays pending and resolves after resume', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t, { suspended: true })
 
   let settled = false
@@ -214,7 +217,7 @@ test('addAutobase while suspended stays pending and resolves after resume', asyn
 // The new writer is an indexer: autobase closes a non-indexer writer, dropping it from
 // `activeWriters`, as soon as its blocks are applied, so it would usually be gone by the time the
 // follow-up batch looks.
-test('the follow-up writer batch sends writers added later', async (t) => {
+test('autobase - the follow-up writer batch sends writers added later', async (t) => {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap)
   const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
@@ -239,7 +242,7 @@ test('the follow-up writer batch sends writers added later', async (t) => {
 
 // Adding an indexer migrates the system core. The follow-up writer batch is pushed out of the
 // test's time frame, so only the re-send after the migration can deliver the new cores.
-test('cores are re-sent after a migration', async (t) => {
+test('autobase - cores are re-sent after a migration', async (t) => {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap)
   const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
@@ -277,7 +280,7 @@ test('cores are re-sent after a migration', async (t) => {
 // Probe: second writer adds the base to the blind peer, reconnect, that writer appends, check the
 // blind peer's stored length.
 
-test('the blind peer is not collected while the autobase is tracked', async (t) => {
+test('autobase - the blind peer is not collected while the autobase is tracked', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t, { gcWait: 100 })
 
   await client.addAutobase(base, [blindPeer.publicKey])
