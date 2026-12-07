@@ -1,4 +1,6 @@
 const b4a = require('b4a')
+const BucketRateLimiter = require('bucket-rate-limit')
+const hcCrypto = require('hypercore-crypto')
 const HyperDHTAddress = require('hyperdht-address')
 const os = require('os')
 const safetyCatch = require('safety-catch')
@@ -14,6 +16,9 @@ const MAX_BATCH_MIN = 3
 const MAX_BATCH_MAX = 9
 const BATCH_IDLE_WAIT = 2000
 const BATCH_MAX_WAIT = 10_000
+const NOTIFICATION_CAPACITY = 10
+const NOTIFICATION_INTERVAL = 1000
+const NOTIFICATION_TIMEOUT = 10_000
 
 class BlindPeering extends SuspendResource {
   /**
@@ -32,6 +37,11 @@ class BlindPeering extends SuspendResource {
       batchMaxWait = BATCH_MAX_WAIT,
       backoffResetWait = 10000,
       client = null,
+      notificationRateLimit = {
+        capacity: NOTIFICATION_CAPACITY,
+        interval: NOTIFICATION_INTERVAL,
+        timeout: NOTIFICATION_TIMEOUT
+      },
       skipConnectionMetadata = false
     } = opts
 
@@ -56,12 +66,30 @@ class BlindPeering extends SuspendResource {
     this.batchIdleWait = batchIdleWait
     this.batchMaxWait = batchMaxWait
     this.backoffResetWait = backoffResetWait
+    this.notificationRate = {
+      limiter: notificationRateLimit
+        ? new BucketRateLimiter(
+            notificationRateLimit.capacity || NOTIFICATION_CAPACITY,
+            notificationRateLimit.interval || NOTIFICATION_INTERVAL
+          )
+        : null,
+      timeout: notificationRateLimit?.timeout || NOTIFICATION_TIMEOUT
+    }
 
     this.stats = {
       addCore: 0,
       addAutobase: 0,
       addAutobee: 0,
-      addCoresTx: 0
+      sendNotification: 0,
+      addCoresTx: 0,
+      addCoresTxRetries: 0,
+      coreTrackersCreated: 0,
+      coreTrackersDestroyed: 0,
+      autobaseTrackersCreated: 0,
+      autobaseTrackersDestroyed: 0,
+      autobeeTrackersCreated: 0,
+      autobeeTrackersDestroyed: 0,
+      notificationsTx: 0
     }
 
     this._handshake = {}
@@ -161,8 +189,93 @@ class BlindPeering extends SuspendResource {
     this.addAutobee(bee, blindPeers, opts).catch(safetyCatch)
   }
 
+  /**
+   * @param {import('hypercore')} core
+   * @param {Array<Buffer>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async sendNotification(
+    core,
+    blindPeers,
+    {
+      roomKey = null,
+      roomDiscoveryKey = null,
+      index = null,
+      upgrade = null,
+      extra = null,
+      appId = null
+    } = {}
+  ) {
+    this.stats.sendNotification++
+    await this._waitNotificationRateLimit()
+
+    await core.ready()
+    if (core.closing || this.closing) return { length: 0 }
+
+    roomKey ??= core.key
+    roomDiscoveryKey ??= hcCrypto.discoveryKey(roomKey)
+    index ??= core.length - 1
+
+    const request = {
+      block: {
+        key: core.key,
+        index,
+        upgrade
+      },
+      destination: {
+        key: roomKey,
+        discoveryKey: roomDiscoveryKey
+      },
+      extra,
+      appId
+    }
+
+    // shuffle peers for random selection, giving priority to connected ones
+    const sortedPeers = this._getBlindPeers(blindPeers)
+      .map((peer) => ({ peer, rand: Math.random() }))
+      .sort((lhs, rhs) => {
+        if (lhs.peer.connected === rhs.peer.connected) return rhs.rand - lhs.rand
+        if (lhs.peer.connected) return -1
+        return 1
+      })
+      .map(({ peer }) => peer)
+
+    const errors = []
+    for (const peer of sortedPeers) {
+      try {
+        const res = await peer.sendNotification(request)
+        return res ?? { length: 0 }
+      } catch (e) {
+        if (this.closing) return { length: 0 }
+        safetyCatch(e)
+        errors.push(e)
+      }
+    }
+    throw BlindPeeringError.NOTIFICATION_FAILED(errors)
+  }
+
+  sendNotificationBackground(core, blindPeers, opts) {
+    this.sendNotification(core, blindPeers, opts).catch(safetyCatch)
+  }
+
+  async _waitNotificationRateLimit() {
+    if (!this.notificationRate.limiter) return
+
+    let timer
+    const totalTimeoutAbort = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(BlindPeeringError.NOTIFICATION_RATE_LIMITED())
+      }, this.notificationRate.timeout)
+      timer.unref()
+    })
+    totalTimeoutAbort.catch(safetyCatch)
+
+    await this.notificationRate.limiter.wait({ abort: totalTimeoutAbort })
+    clearTimeout(timer)
+  }
+
   async _close() {
     this._stopGC()
+    this.notificationRate.limiter?.destroy()
     this.dht.off('close', this._onDhtClose)
     this.dht.off('network-change', this._onNetworkChange)
     for (const peer of this.blindPeers.values()) {
