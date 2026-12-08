@@ -32,7 +32,12 @@ function createClient(t, dht, store, opts) {
   return client
 }
 
-async function loadAutobase(t, store, autobaseBootstrap = null) {
+async function loadAutobase(
+  t,
+  store,
+  autobaseBootstrap = null,
+  { addIndexers = true, namespace = 'base', autobaseOpts = {} } = {}
+) {
   const open = (store) => {
     return store.get('view', { valueEncoding: 'json' })
   }
@@ -41,7 +46,7 @@ async function loadAutobase(t, store, autobaseBootstrap = null) {
     for (const { value } of batch) {
       if (value.add) {
         const key = b4a.from(value.add, 'hex')
-        await base.addWriter(key, { indexer: true })
+        await base.addWriter(key, { indexer: addIndexers })
         continue
       }
 
@@ -49,12 +54,13 @@ async function loadAutobase(t, store, autobaseBootstrap = null) {
     }
   }
 
-  const base = new Autobase(store.namespace('base'), autobaseBootstrap, {
+  const base = new Autobase(store.namespace(namespace), autobaseBootstrap, {
     open,
     apply,
     valueEncoding: 'json',
     ackInterval: 10,
-    ackThreshold: 0
+    ackThreshold: 0,
+    ...autobaseOpts
   })
   await base.ready()
   t.teardown(
@@ -67,11 +73,12 @@ async function loadAutobase(t, store, autobaseBootstrap = null) {
   return { base }
 }
 
-async function loadAutobee(t, store, { mostRecentTrusted = null } = {}) {
+async function loadAutobee(t, store, key = null) {
   async function apply(nodes, view, host) {
     for (const node of nodes) {
       const op = JSON.parse(node.value)
 
+      if (op.addWriter) host.addWriter(op.addWriter)
       if (op.anchor) await host.createAnchor(node.key, node.length)
 
       const w = view.write()
@@ -80,10 +87,9 @@ async function loadAutobee(t, store, { mostRecentTrusted = null } = {}) {
     }
   }
 
-  const bee = new Autobee(store.namespace('autobee'), null, {
+  const bee = new Autobee(store.namespace('autobee'), key, {
     isTrusted: (key) => true,
-    mostRecentTrusted:
-      mostRecentTrusted || (() => ({ key: bee.local.key, length: bee.local.length })),
+    mostRecentTrusted: () => ({ key: bee.local.key, length: bee.local.length }),
     apply
   })
   t.teardown(async () => await bee.close())
@@ -177,17 +183,17 @@ async function setupPeer(t, bootstrap) {
   return { swarm, store }
 }
 
-async function setupAutobaseHolder(t, bootstrap, autobaseBootstrap = null) {
+async function setupAutobaseHolder(t, bootstrap, autobaseBootstrap = null, autobaseOpts = {}) {
   const { swarm, store } = await setupPeer(t, bootstrap)
-  const { base } = await loadAutobase(t, store, autobaseBootstrap)
+  const { base } = await loadAutobase(t, store, autobaseBootstrap, { autobaseOpts })
   swarm.join(base.discoveryKey)
 
   return { swarm, store, base }
 }
 
-async function setupAutobeeHolder(t, bootstrap, beeOpts = {}) {
+async function setupAutobeeHolder(t, bootstrap, key = null) {
   const { swarm, store } = await setupPeer(t, bootstrap)
-  const { bee } = await loadAutobee(t, store, beeOpts)
+  const { bee } = await loadAutobee(t, store, key)
   swarm.join(bee.discoveryKey)
 
   return { swarm, store, bee }
@@ -246,6 +252,13 @@ async function setup(
   return { bootstrap, blindPeers, blindPeer: blindPeers[0], swarm, store, core, client }
 }
 
+// keys of the cores the blind peer adds from now on
+function recordAddedKeys(blindPeer) {
+  const addedKeys = []
+  blindPeer.on('add-core', (record) => addedKeys.push(b4a.toString(record.key, 'hex')))
+  return addedKeys
+}
+
 // the client side BlindPeer for a blind peer instance
 function getPeer(client, blindPeer) {
   return client.blindPeers.get(b4a.toString(blindPeer.publicKey, 'hex'))
@@ -259,12 +272,15 @@ module.exports = {
   initBlindPeer,
   initBlindPeers,
   setupPushGateway,
+  loadAutobase,
   setupAutobaseHolder,
   setupAutobeeHolder,
+  getBlindPeerStoredLength,
   getPeer,
   waitUntilStoredOn,
   sleep,
   waitUntil,
   assertUntilOk,
-  assertUntilIs
+  assertUntilIs,
+  recordAddedKeys
 }

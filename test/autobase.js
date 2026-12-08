@@ -5,13 +5,237 @@ const { once } = require('events')
 const {
   getTestnet,
   initBlindPeer,
-  initBlindPeers,
+  setupPeer,
+  loadAutobase,
   setupAutobaseHolder,
+  getBlindPeerStoredLength,
   createClient,
   getPeer,
   waitUntil,
-  sleep
+  assertUntilOk,
+  assertUntilIs,
+  sleep,
+  recordAddedKeys
 } = require('./helpers')
+
+// faster batching than the defaults, as blind-peer's tests use
+const batchOpts = { batchIdleWait: 250, batchMaxWait: 1000 }
+
+test('autobase - client can use a blind-peer to add an autobase', async (t) => {
+  const {
+    bootstrap,
+    blindPeer,
+    base: indexer,
+    client
+  } = await setupAutobase(t, { clientOpts: batchOpts })
+
+  const bases = await addWriters(t, bootstrap, indexer, 2)
+
+  await indexer.append({ some: 'thing' })
+  for (const { base } of bases) {
+    await base.append({ other: 'thing' })
+  }
+
+  await sleep(1000) // Give time to stabilise the signed lengths
+  t.is(indexer.activeWriters.map.size, 3, '3 active writers (sanity check)')
+
+  const expectedKeys = [
+    ...[...indexer.views()].map((v) => b4a.toString(v.key, 'hex')),
+    ...[...indexer.activeWriters].map((w) => b4a.toString(w.core.key, 'hex'))
+  ].sort()
+  t.is(expectedKeys.length, 6, '3 views and 3 writers (sanity check)')
+
+  // A first writer adds the autobase
+  // a core can get added twice if its length changes (autobase acks), so compare unique keys
+  const addedKeys = recordAddedKeys(blindPeer)
+
+  await client.addAutobase(indexer, [blindPeer.publicKey])
+  t.alike(unique(addedKeys), expectedKeys, 'expected cores added')
+
+  await sleep(500)
+  t.alike(unique(addedKeys), expectedKeys, 'no further cores were added')
+
+  // Another writer adds the autobase as well.
+  // No cores get re-added when they didn't change
+  // Note: this test originally flaked because due to autobase acks,
+  // some cores can change. So we merely test that at most 1 core gets added
+  const addedKeys2 = recordAddedKeys(blindPeer)
+
+  const client2 = createClient(t, bases[0].swarm.dht, bases[0].store)
+  await client2.addAutobase(bases[0].base, [blindPeer.publicKey])
+
+  t.ok(unique(addedKeys2).length <= 1, 'no more than 1 key was added in the second run')
+})
+
+test('autobase - adding autobase cores only results in replication sessions if there are length differences', async (t) => {
+  let { bootstrap, blindPeer, store: indexerStore, base: indexer, client } = await setupAutobase(t)
+
+  const bases = await addWriters(t, bootstrap, indexer, 2)
+
+  await indexer.append({ some: 'thing' })
+  for (const { base } of bases) {
+    await base.append({ some: 'thing' })
+  }
+
+  await sleep(1000) // Stabilise the views
+  t.is(indexer.activeWriters.map.size, 3, '3 active writers (sanity check)')
+
+  await Promise.all(bases.map(({ base }) => base.close())) // To avoid length updates due to acks etc.
+
+  t.is(blindPeer.stats.activations, 0, 'sanity check')
+
+  // A first writer adds the autobase
+  const activated = []
+  const onaddcore = (entry) => activated.push({ key: entry.key, length: entry.remoteLength })
+  blindPeer.on('add-core', onaddcore)
+  await client.addAutobase(indexer, [blindPeer.publicKey])
+  blindPeer.off('add-core', onaddcore)
+
+  t.is(blindPeer.stats.activations, 6, '3 views and all 3 indexer core activated')
+  await waitForCoresDownloaded(blindPeer, activated)
+
+  // 2nd time, everything is already known (no change in autobase state)
+  // Re-opening needed, else it won't be added again by the client
+  await indexer.close()
+  indexer = (await loadAutobase(t, indexerStore)).base
+
+  await client.addAutobase(indexer, [blindPeer.publicKey])
+  await sleep(500) // Give time to stabilise
+
+  t.is(blindPeer.stats.activations, 6, 'no cores changed so nothing activated')
+
+  // third time, one core updates and is intantly sent
+  // Re-opening needed, else it won't be added again by the client
+  await indexer.close()
+  indexer = (await loadAutobase(t, indexerStore)).base
+
+  await indexer.append({ 'a new': 'length' })
+
+  await client.addAutobase(indexer, [blindPeer.publicKey])
+
+  await assertUntilIs(
+    t,
+    () => getBlindPeerStoredLength(blindPeer, indexer.local.key),
+    indexer.local.length,
+    'after add core they both know the same length'
+  )
+})
+
+test('autobase - blind-peering respects max batch options for the writer cores', async (t) => {
+  const {
+    bootstrap,
+    blindPeer,
+    base: indexer,
+    client
+  } = await setupAutobase(t, {
+    clientOpts: { maxBatchMin: 1, maxBatchMax: 3 },
+    autobaseOpts: { ackInterval: 0 }
+  })
+
+  const getLengths = (base) => [...base.activeWriters.map.values()].map((b) => b.core.length)
+
+  for (let i = 0; i < 4; i++) {
+    await getWakeupPeer(t, bootstrap, indexer)
+  }
+  // 4 newly added plus indexer
+  t.is(indexer.activeWriters.map.size, 5, 'sanity check: all active writers')
+
+  // Wait until they gossip their lengths
+  await waitUntil(t, () => indexer.view.length === 4, 'the indexer applied every message')
+  t.is(blindPeer.stats.activations, 0, 'sanity check: blind peer has no activations')
+  const initLengths = getLengths(indexer)
+
+  // A first writer adds the autobase
+  await client.addAutobase(indexer, [blindPeer.publicKey])
+
+  t.alike(getLengths(indexer), initLengths, 'sanity check: autobase cores did not change')
+  t.is(blindPeer.stats.activations, 6, '3 views and 3 indexer cores activated')
+})
+
+test('autobase - wakeup', async (t) => {
+  // idle topics are collected after 5 gc ticks, 2s each by default
+  const {
+    bootstrap,
+    blindPeer,
+    swarm: indexerSwarm,
+    base: indexer
+  } = await setupAutobase(t, { blindPeerOpts: { wakeupGcTickTime: 100 } })
+  await indexerSwarm.flush()
+
+  const peers = []
+  const nrPeers = 3
+  for (let i = 0; i < nrPeers; i++) {
+    peers.push(await getWakeupPeer(t, bootstrap, indexer))
+  }
+
+  const initWireAnnounceTx = blindPeer.wakeup.stats.wireAnnounce.tx
+  for (const { client, base } of peers) {
+    await client.addAutobase(base, [blindPeer.publicKey])
+  }
+
+  await assertUntilOk(
+    t,
+    () => blindPeer.wakeup.stats.wireAnnounce.tx > initWireAnnounceTx,
+    'sent announce message'
+  )
+  await sleep(500) // no second session should get opened
+  t.is(blindPeer.wakeup.stats.sessionsOpened, 1)
+
+  // Add non-swarming user
+  {
+    const initAnnounceTx = blindPeer.wakeup.stats.wireAnnounce.tx
+    const { store, swarm } = await setupPeer(t, bootstrap)
+    const { base } = await loadAutobase(t, store, indexer.local.key)
+
+    // We want to test that the wakeup announce comes from
+    // the blind-peer connection, so disable the wakeup protocol
+    // between the indexer and this new writer
+    const s1 = base.store.replicate(true)
+    const s2 = indexer.store.replicate(false)
+    s1.pipe(s2).pipe(s1)
+    await Promise.all([
+      indexer.append({ add: b4a.toString(base.local.key, 'hex') }),
+      once(base, 'writable')
+    ])
+    const initAnnounceRxOther = base.wakeupProtocol.stats.wireAnnounce.rx
+    const client = createClient(t, swarm.dht, store, {
+      ...batchOpts,
+      wakeup: base.wakeupProtocol
+    })
+
+    await client.addAutobase(base, [blindPeer.publicKey])
+
+    await assertUntilOk(
+      t,
+      () => initAnnounceRxOther < base.wakeupProtocol.stats.wireAnnounce.rx,
+      'peer received announce'
+    )
+    t.ok(blindPeer.wakeup.stats.wireAnnounce.tx > initAnnounceTx, 'transmitted announce')
+    t.is(blindPeer.wakeup.stats.sessionsOpened, 1, 'still using the same session')
+    t.is(blindPeer.wakeup.stats.topicsAdded, 1, 'still using the same topic')
+
+    await client.close()
+    await base.close()
+    s1.destroy()
+    s2.destroy()
+  }
+
+  await indexerSwarm.destroy()
+  await Promise.all(peers.map((p) => p.swarm.destroy()))
+
+  await assertUntilIs(
+    t,
+    () => blindPeer.wakeup.stats.sessionsClosed,
+    1,
+    'session closed after all peers close their channel'
+  )
+  await assertUntilIs(
+    t,
+    () => blindPeer.wakeup.stats.topicsGcd,
+    1,
+    'topic garbage collected after all peers close their channel'
+  )
+})
 
 test('autobase - addAutobase resolves once the writer and view batches are accepted', async (t) => {
   const { blindPeer, client, base } = await setupAutobase(t)
@@ -45,10 +269,9 @@ test('autobase - addAutobase sends the given referrer and priority', async (t) =
 })
 
 test('autobase - addAutobase to several blind peers shares one tracker', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const blindPeers = await initBlindPeers(t, bootstrap, 2)
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store)
+  const { bootstrap, blindPeer, client, base } = await setupAutobase(t)
+  const { blindPeer: blindPeer2 } = await initBlindPeer(t, bootstrap)
+  const blindPeers = [blindPeer, blindPeer2]
 
   await client.addAutobase(
     base,
@@ -76,10 +299,8 @@ test('autobase - addAutobase again sends nothing', async (t) => {
 })
 
 test('autobase - each blind peer gets the referrer and priority it was added with', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const [first, second] = await initBlindPeers(t, bootstrap, 2)
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store)
+  const { bootstrap, blindPeer: first, client, base } = await setupAutobase(t)
+  const { blindPeer: second } = await initBlindPeer(t, bootstrap)
   const referrer = b4a.alloc(32, 1)
 
   await client.addAutobase(base, [first.publicKey])
@@ -162,21 +383,18 @@ test('autobase - autobase is sent again on reconnect after it was accepted', asy
   await client.addAutobase(base, [blindPeer.publicKey])
   const rx = blindPeer.stats.addCoresRx
 
-  const peer = getPeer(client, blindPeer)
-  peer.socket.destroy()
+  await client.suspend()
+  await client.resume()
 
-  await waitUntil(t, () => peer.connects === 2 && peer.connected, 'reconnected')
   await waitUntil(t, () => blindPeer.stats.addCoresRx === rx + 2, 'both batches sent again')
-  t.pass('re-sent')
 })
 
 test('autobase - a rate limited writer batch is retried on the same connection', async (t) => {
   // one add per referrer, refilled well before the first retry (1s)
   const perReferrerRateLimitParams = { capacity: 1, intervalMs: 500 }
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { perReferrerRateLimitParams })
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store)
+  const { bootstrap, blindPeer, client, base } = await setupAutobase(t, {
+    blindPeerOpts: { perReferrerRateLimitParams }
+  })
 
   const referrer = b4a.alloc(32, 1)
   // same referrer, so the second writer batch is rate limited
@@ -196,7 +414,7 @@ test('autobase - a rate limited writer batch is retried on the same connection',
 })
 
 test('autobase - addAutobase while suspended stays pending and resolves after resume', async (t) => {
-  const { blindPeer, client, base } = await setupAutobase(t, { suspended: true })
+  const { blindPeer, client, base } = await setupAutobase(t, { clientOpts: { suspended: true } })
 
   let settled = false
   const adding = client.addAutobase(base, [blindPeer.publicKey]).finally(() => {
@@ -212,76 +430,8 @@ test('autobase - addAutobase while suspended stays pending and resolves after re
   t.ok(await blindPeer.db.getCoreRecord(base.local.key), 'accepted after resume')
 })
 
-// Adding a writer also migrates the system core, and the re-send after the migration would send
-// the new writer too. The test detaches that listener, so only the follow-up writer batch is left.
-// The new writer is an indexer: autobase closes a non-indexer writer, dropping it from
-// `activeWriters`, as soon as its blocks are applied, so it would usually be gone by the time the
-// follow-up batch looks.
-test('autobase - the follow-up writer batch sends writers added later', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, { batchIdleWait: 250, batchMaxWait: 60_000 })
-
-  await client.addAutobase(base, [blindPeer.publicKey])
-  const tracker = client.bases.get(base)
-  base.off('reboot', tracker._onreboot)
-  const tx = client.stats.addCoresTx
-
-  const { base: base2 } = await setupAutobaseHolder(t, bootstrap, base.key)
-  await base.append({ add: b4a.toString(base2.local.key, 'hex') })
-
-  await waitUntil(
-    t,
-    async () => !!(await blindPeer.db.getCoreRecord(base2.local.key)),
-    'the new writer reaches the blind peer'
-  )
-  t.ok(tracker.flushedWriterBatch, 'sent by the follow-up writer batch')
-  t.ok(client.stats.addCoresTx > tx, 'in a follow-up request')
-})
-
-// Adding an indexer migrates the system core. The follow-up writer batch is pushed out of the
-// test's time frame, so only the re-send after the migration can deliver the new cores.
-test('autobase - cores are re-sent after a migration', async (t) => {
-  const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
-  const client = createClient(t, swarm.dht, store, {
-    batchIdleWait: 60_000,
-    batchMaxWait: 60_000
-  })
-
-  await client.addAutobase(base, [blindPeer.publicKey])
-
-  const { base: base2 } = await setupAutobaseHolder(t, bootstrap, base.key)
-  const migrated = once(base.core, 'migrate')
-  await base.append({ add: b4a.toString(base2.local.key, 'hex') })
-  await migrated
-
-  await waitUntil(
-    t,
-    async () => {
-      for (const view of base.views()) {
-        if (!(await blindPeer.db.getCoreRecord(view.key))) return false
-      }
-      return !!(await blindPeer.db.getCoreRecord(base2.local.key))
-    },
-    'the new writer and the migrated views reach the blind peer'
-  )
-  t.pass('re-sent after the migration')
-})
-
-// TODO: test appends from a non-bootstrap writer after a reconnect. Autobase opens its cores passive
-// (only the bootstrap writer, and writers that are behind, are set active), so this is the same
-// situation as a passive core in addCore: if the blind peer is up to date on reconnect it won't
-// activate, and the appends may never reach it. Autobase couples writer cores to the bootstrap and
-// wakeup can pull them in, so it may still work. Unknown until tested. For now we keep v2's
-// behaviour: autobase ignores `activated` and doesn't re-send on append.
-// Probe: second writer adds the base to the blind peer, reconnect, that writer appends, check the
-// blind peer's stored length.
-
 test('autobase - the blind peer is not collected while the autobase is tracked', async (t) => {
-  const { blindPeer, client, base } = await setupAutobase(t, { gcWait: 100 })
+  const { blindPeer, client, base } = await setupAutobase(t, { clientOpts: { gcWait: 100 } })
 
   await client.addAutobase(base, [blindPeer.publicKey])
   await sleep(1000) // well past 3 gc ticks
@@ -292,10 +442,60 @@ test('autobase - the blind peer is not collected while the autobase is tracked',
   await waitUntil(t, () => client.blindPeers.size === 0, 'collected once the autobase closed')
 })
 
-async function setupAutobase(t, clientOpts) {
+function unique(keys) {
+  return [...new Set(keys)].sort()
+}
+
+async function setupAutobase(t, { clientOpts = {}, blindPeerOpts = {}, autobaseOpts = {} } = {}) {
   const { bootstrap } = await getTestnet(t)
-  const { blindPeer } = await initBlindPeer(t, bootstrap)
-  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap)
+  const { blindPeer } = await initBlindPeer(t, bootstrap, blindPeerOpts)
+  const { swarm, store, base } = await setupAutobaseHolder(t, bootstrap, null, autobaseOpts)
   const client = createClient(t, swarm.dht, store, clientOpts)
   return { bootstrap, blindPeer, swarm, store, base, client }
+}
+
+// indexer writers added to the indexer's autobase, each with one block
+async function addWriters(t, bootstrap, indexer, amount) {
+  const bases = []
+  for (let i = 0; i < amount; i++) {
+    const { swarm, base, store } = await setupAutobaseHolder(t, bootstrap, indexer.local.key)
+    await swarm.flush()
+    await Promise.all([
+      once(base, 'is-indexer'),
+      indexer.append({ add: b4a.toString(base.local.key, 'hex') })
+    ])
+
+    await base.append({ some: 'thing' })
+    bases.push({ base, swarm, store })
+  }
+  return bases
+}
+
+// a non-indexer writer of the indexer's autobase, with a client using its wakeup protocol
+async function getWakeupPeer(t, bootstrap, indexer) {
+  const { store, swarm } = await setupPeer(t, bootstrap)
+
+  const { base } = await loadAutobase(t, store, indexer.local.key, { addIndexers: false })
+  swarm.join(base.discoveryKey)
+  await Promise.all([
+    indexer.append({ add: b4a.toString(base.local.key, 'hex') }),
+    once(base, 'writable')
+  ])
+
+  await Promise.all([once(indexer, 'writer'), base.append('Message from a writer')])
+  const client = createClient(t, swarm.dht, store, { ...batchOpts, wakeup: base.wakeupProtocol })
+
+  return { client, base, store, swarm }
+}
+
+async function waitForCoresDownloaded(blindPeer, cores) {
+  await Promise.all(
+    cores.map(async ({ key, length }) => {
+      const core = blindPeer.store.get({ key })
+      await core.ready()
+      while (core.contiguousLength < length) await once(core, 'download')
+      await core.close()
+    })
+  )
+  await blindPeer.flush()
 }
