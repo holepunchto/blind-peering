@@ -29,7 +29,7 @@ async function setupNotifications(t, clientOpts) {
   const client = createClient(t, swarm.dht, store, clientOpts)
   await client.addCore(core, [blindPeer.publicKey])
 
-  return { bootstrap, blindPeer, sentMessages, core, client }
+  return { bootstrap, gateway, blindPeer, sentMessages, swarm, store, core, client }
 }
 
 test('notifications - sendNotification sends the notification to the blind peer', async (t) => {
@@ -109,8 +109,10 @@ test('notifications - sendNotification gets rate limited', async (t) => {
 test('notifications - sendNotification falls back to the next blind peer when one fails', async (t) => {
   const { bootstrap } = await getTestnet(t)
   const { gateway, sentMessages } = await setupPushGateway(t, bootstrap)
+  // rejects the unknown core after a second lookup, 5s later by default
   const { blindPeer: failing } = await initBlindPeer(t, bootstrap, {
-    pushGatewayKeys: [gateway.publicKey]
+    pushGatewayKeys: [gateway.publicKey],
+    retryRecordLookupTimeout: 100
   })
   const { blindPeer: working } = await initBlindPeer(t, bootstrap, {
     pushGatewayKeys: [gateway.publicKey]
@@ -229,4 +231,93 @@ test('notifications - sendNotification to a HyperDHT address reuses the existing
   t.is(client.blindPeers.size, 1, 'no second blind peer')
   t.is(getPeer(client, blindPeer), peer, 'same blind peer')
   t.is(blindPeer.stats.notificationsSent, 1, 'sent')
+})
+
+test('notifications - sendNotification distributes requests across connected blind peers', async (t) => {
+  const {
+    bootstrap,
+    gateway,
+    blindPeer: blindPeer1,
+    sentMessages,
+    core,
+    client
+  } = await setupNotifications(t, { notificationRateLimit: null })
+  const { blindPeer: blindPeer2 } = await initBlindPeer(t, bootstrap, {
+    pushGatewayKeys: [gateway.publicKey]
+  })
+  await client.addCore(core, [blindPeer2.publicKey])
+
+  t.is(client.blindPeers.size, 2, 'client has two blind peers')
+  t.ok(
+    Array.from(client.blindPeers.values()).every((peer) => peer.connected),
+    'both blind peers are connected'
+  )
+
+  const promises = []
+  for (let i = 0; i < 64; i++) {
+    promises.push(client.sendNotification(core, [blindPeer1.publicKey, blindPeer2.publicKey]))
+  }
+  await Promise.all(promises)
+
+  t.ok(blindPeer1.stats.notificationsSent > 0, 'first blind peer sent a notification')
+  t.ok(blindPeer2.stats.notificationsSent > 0, 'second blind peer sent a notification')
+  t.is(
+    blindPeer1.stats.notificationsSent + blindPeer2.stats.notificationsSent,
+    64,
+    'each request used one blind peer'
+  )
+  t.is(sentMessages.length, 64, 'gateway received every notification')
+  t.is(client.stats.notificationsTx, 64, 'client counted every notification')
+})
+
+test('notifications - send push notification falls back when a blind peer is unreachable', async (t) => {
+  // the setup client adds the core to the blind peer, then a new client sends the notifications
+  const {
+    blindPeer,
+    sentMessages,
+    swarm,
+    store,
+    core,
+    client: initClient
+  } = await setupNotifications(t)
+  await initClient.close()
+
+  const deadKey = crypto.keyPair().publicKey
+  const client = createClient(t, swarm.dht, store, { notificationRateLimit: null })
+
+  t.is(sentMessages.length, 0, 'sanity check')
+
+  // peers are tried in random order, so some requests hit the dead peer first and must fall back
+  const total = 64
+  const promises = []
+  for (let i = 0; i < total; i++) {
+    promises.push(client.sendNotification(core, [deadKey, blindPeer.publicKey]))
+  }
+  await Promise.all(promises)
+
+  t.is(blindPeer.stats.notificationsSent, total, 'working blind peer sent every notification')
+  t.is(sentMessages.length, total, 'gateway received every notification')
+})
+
+test('notifications - blind-peering handles not ready cores for push notifications', async (t) => {
+  const { blindPeer, sentMessages, store, client } = await setupNotifications(t)
+
+  {
+    const core = store.get({ name: 'core' })
+    await core.ready()
+    await Promise.all([
+      once(blindPeer, 'notification-sent'),
+      client.sendNotification(core, [blindPeer.publicKey])
+    ])
+    t.is(sentMessages.length, 1, 'push gateway received the notification when core was ready')
+  }
+
+  {
+    const core = store.get({ name: 'core' })
+    await Promise.all([
+      once(blindPeer, 'notification-sent'),
+      client.sendNotification(core, [blindPeer.publicKey])
+    ])
+    t.is(sentMessages.length, 2, 'push gateway received the notification when core was not ready')
+  }
 })

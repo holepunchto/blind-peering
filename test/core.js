@@ -1,7 +1,7 @@
 const test = require('brittle')
 const HyperDHTAddress = require('hyperdht-address')
 const b4a = require('b4a')
-const { setup, getPeer, waitUntil, waitUntilStoredOn } = require('./helpers/index.js')
+const { setup, getPeer, waitUntil, waitUntilStoredOn, sleep } = require('./helpers/index.js')
 
 test('core - addCore tracks correct blindPeers', async (t) => {
   const { bootstrap, blindPeers, client, core } = await setup(t, { blindPeerAmount: 4 })
@@ -70,34 +70,28 @@ test('core - addCore adds to every given blind peer', async (t) => {
 })
 
 test('core - repeated addCore sends once', async (t) => {
-  const { blindPeer, client, core } = await setup(t)
+  const { blindPeer, client, store, core } = await setup(t)
 
+  // concurrent, before connecting
   await Promise.all([
     client.addCore(core, [blindPeer.publicKey]),
     client.addCore(core, [blindPeer.publicKey])
   ])
+  // again, after it was accepted
   await client.addCore(core, [blindPeer.publicKey])
 
-  t.is(getPeer(client, blindPeer).cores.size, 1, 'one entry')
-  t.is(client.stats.addCore, 1, 'one add')
-  t.is(client.stats.addCoresTx, 1, 'one tx')
-  t.is(blindPeer.stats.addCoresRx, 1, 'one rx')
-  t.is(blindPeer.digest.cores, 1, 'blind peer stored one core')
-})
-
-test('core - concurrent addCore of a new core on an existing connection sends once', async (t) => {
-  const { blindPeer, client, store, core } = await setup(t)
-
-  await client.addCore(core, [blindPeer.publicKey])
-  t.is(client.stats.addCoresTx, 1, 'one tx for the first core')
-
-  // consecutive adds, without giving replication time to start
+  // concurrent on the existing connection, while the first is in flight
   const core2 = store.get({ name: 'core2' })
   await Promise.all([
     client.addCore(core2, [blindPeer.publicKey]),
     client.addCore(core2, [blindPeer.publicKey])
   ])
-  t.is(client.stats.addCoresTx, 2, 'one tx for the new core')
+
+  t.is(getPeer(client, blindPeer).cores.size, 2, 'one entry per core')
+  t.is(client.stats.addCore, 2, 'one add per core')
+  t.is(client.stats.addCoresTx, 2, 'one tx per core')
+  t.is(blindPeer.stats.addCoresRx, 2, 'one rx per core')
+  t.is(blindPeer.digest.cores, 2, 'blind peer stored each core once')
 })
 
 test('core - multiple addCore before connecting are all sent once connected', async (t) => {
@@ -227,6 +221,36 @@ test('core - addCoreBackground adds core', async (t) => {
   await waitUntilStoredOn(t, [blindPeer], core)
 })
 
+test('core - addCore while suspended stays pending and resolves after resume', async (t) => {
+  const { blindPeer, client, core } = await setup(t, { clientOpts: { suspended: true } })
+
+  let settled = false
+  const adding = client.addCore(core, [blindPeer.publicKey]).finally(() => {
+    settled = true
+  })
+
+  await sleep(500)
+  t.not(settled, 'still pending while suspended')
+  t.is(blindPeer.stats.addCoresRx, 0, 'nothing sent while suspended')
+
+  await client.resume()
+  await adding
+  t.ok(await blindPeer.db.getCoreRecord(core.key), 'accepted after resume')
+})
+
+test('core - close rejects pending adds', async (t) => {
+  const { blindPeer, client, core } = await setup(t)
+  await blindPeer.close()
+
+  const adding = client.addCore(core, [blindPeer.publicKey])
+  await waitUntil(t, () => client.blindPeers.size === 1, 'add is pending')
+
+  await client.close()
+
+  await t.exception(adding, /BLIND_PEERING_CLOSED/, 'pending add rejected')
+  t.is(client.blindPeers.size, 0, 'blind peers cleared')
+})
+
 test('core - closing the core rejects a pending add', async (t) => {
   const { blindPeer, client, core } = await setup(t)
   await blindPeer.close() // unreachable, so the add stays pending
@@ -251,13 +275,19 @@ test('core - addCore on a closed core throws', async (t) => {
 test('core - an error the blind peer cannot recover from rejects the add and removes it', async (t) => {
   const { blindPeer, client, core } = await setup(t)
 
+  // simulate the blind peer failing the request with an error we don't retry. Only the error
+  // code reaches the client, and it must be one the muxer can send, else it closes the channel
   blindPeer._onaddcores = async () => {
-    const err = new Error('unknown core')
-    err.code = 'UNKNOWN_CORE'
+    const err = new Error('some unexpected error')
+    err.code = 'REQUEST_NOT_HANDLED'
     throw err
   }
 
-  await t.exception(client.addCore(core, [blindPeer.publicKey]), /UNKNOWN_CORE/, 'add rejected')
+  await t.exception(
+    client.addCore(core, [blindPeer.publicKey]),
+    /REQUEST_NOT_HANDLED/,
+    'add rejected'
+  )
   t.is(client.stats.addCoresTx, 1, 'not retried')
   t.is(getPeer(client, blindPeer).cores.size, 0, 'entry removed')
   t.is(client.cores.size, 0, 'tracker removed')

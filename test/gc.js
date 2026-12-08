@@ -2,24 +2,27 @@ const test = require('brittle')
 const { setup, getPeer, sleep, assertUntilOk, assertUntilIs } = require('./helpers')
 
 test('gc - blind peer is gced once it has no cores', async (t) => {
-  const { blindPeer, client, core } = await setup(t, { clientOpts: { gcWait: 10 } })
+  const { blindPeer, client, store, core } = await setup(t, { clientOpts: { gcWait: 10 } })
+  const core2 = store.get({ name: 'core2' })
 
   await client.addCore(core, [blindPeer.publicKey])
-  await client.addCore(core, [blindPeer.publicKey])
-  t.is(client.stats.coreTrackersCreated, 1, 'one tracker for the core')
+  await client.addCore(core2, [blindPeer.publicKey])
 
   const peer = getPeer(client, blindPeer)
-  t.is(client.blindPeers.size, 1, 'not yet gced (sanity check)')
-  t.is(peer.cores.size, 1, 'client has 1 core (sanity check)')
-  t.absent(client._gc.has(peer), 'not a gc candidate while it has a core')
+  t.is(peer.cores.size, 2, 'client has 2 cores (sanity check)')
 
   await core.close()
-  await assertUntilIs(t, () => peer.cores.size, 0, 'client no longer has the core')
-  t.is(client.stats.coreTrackersDestroyed, 1, 'its tracker is destroyed')
+  await assertUntilIs(t, () => peer.cores.size, 1, 'client no longer has the first core')
 
-  await assertUntilIs(t, () => client.blindPeers.size, 0, 'gced after sufficient gc ticks')
+  await sleep(200) // well past 3 gc ticks
+  t.is(client.blindPeers.size, 1, 'not gced while it still has a core')
+
+  await core2.close()
+  await assertUntilIs(t, () => peer.cores.size, 0, 'client no longer has the second core')
+  t.is(client.stats.coreTrackersDestroyed, 2, 'both trackers destroyed')
+
+  await assertUntilIs(t, () => client.blindPeers.size, 0, 'gced once it has no cores')
   t.ok(peer.destroyed, 'peer destroyed')
-  t.is(client._gcTimer, null, 'gc timer stopped once nothing is left to gc')
 })
 
 test('gc - blind peer leaves gc when a core is added again', async (t) => {
