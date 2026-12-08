@@ -13,6 +13,7 @@ async function runTests() {
   await test.load(import.meta.resolve('./core.js'))
   await test.load(import.meta.resolve('./gc.js'))
   await test.load(import.meta.resolve('./notifications.js'))
+  await test.load(import.meta.resolve('./pick.js'))
 
   test.resume()
 }

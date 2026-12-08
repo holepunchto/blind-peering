@@ -11,6 +11,7 @@ const CoreTracker = require('./lib/core.js')
 const AutobaseTracker = require('./lib/autobase.js')
 const AutobeeTracker = require('./lib/autobee.js')
 const BlindPeeringError = require('./lib/errors.js')
+const pickClosest = require('./lib/pick.js')
 
 const MAX_BATCH_MIN = 3
 const MAX_BATCH_MAX = 9
@@ -366,3 +367,28 @@ function getBlocksUploadedTo(stream) {
 }
 
 module.exports = BlindPeering
+module.exports.pick = pick
+
+/**
+ * @param {Uint8Array} target
+ * @param {Array<{ key: Uint8Array, group?: any }>} blindPeers keys are HyperDHTAddress encoded buffers
+ * @param {number} n
+ * @returns {Array<Uint8Array>} the picked keys as given, closest first
+ */
+function pick(target, blindPeers, n) {
+  const infos = toBlindPeerInfos(blindPeers)
+  const closest = pickClosest(target, infos, n)
+  return closest.map((info) => info.encodedKey)
+}
+
+function decodeKey(encodedKey) {
+  const { key } = HyperDHTAddress.decode(encodedKey)
+  return { key, encodedKey }
+}
+
+function toBlindPeerInfos(blindPeers) {
+  return blindPeers.map((blindPeer) => {
+    const { key, encodedKey } = decodeKey(blindPeer.key)
+    return { key, encodedKey, group: blindPeer.group }
+  })
+}
