@@ -313,7 +313,6 @@ class BlindPeering extends SuspendResource {
   _startGC() {
     if (this._gcTimer || this.closing || this.shouldBeSuspended || !this._gc.size) return
     this._gcTimer = setInterval(() => this._runGC(), this.gcWait)
-    this._gcTimer.unref()
   }
 
   _stopGC() {
