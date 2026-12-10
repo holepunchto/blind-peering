@@ -230,7 +230,7 @@ test('core - addCore while suspended stays pending and resolves after resume', a
   })
 
   await sleep(500)
-  t.not(settled, 'still pending while suspended')
+  t.is(settled, false, 'still pending while suspended')
   t.is(blindPeer.stats.addCoresRx, 0, 'nothing sent while suspended')
 
   await client.resume()
