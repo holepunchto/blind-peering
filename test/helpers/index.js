@@ -107,17 +107,6 @@ async function initBlindPeer(t, bootstrap, opts = {}) {
   return { blindPeer }
 }
 
-async function initBlindPeers(t, bootstrap, amount) {
-  const blindPeers = []
-
-  for (let i = 0; i < amount; i++) {
-    const { blindPeer } = await initBlindPeer(t, bootstrap)
-    blindPeers.push(blindPeer)
-  }
-
-  return blindPeers
-}
-
 async function getBlindPeerStoredLength(blindPeer, key) {
   const [info] = await blindPeer.store.storage.getInfos([crypto.discoveryKey(key)])
   return info?.head?.length ?? 0
@@ -270,7 +259,6 @@ module.exports = {
   setupPeer,
   createClient,
   initBlindPeer,
-  initBlindPeers,
   setupPushGateway,
   loadAutobase,
   setupAutobaseHolder,
