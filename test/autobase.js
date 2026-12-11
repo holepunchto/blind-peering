@@ -25,15 +25,26 @@ test('autobase - another peer reads an added autobase from the blind peer', asyn
   await base.append({ block: 0 })
   await client.addAutobase(base, [blindPeer.publicKey])
   await base.append({ block: 1 })
-  await waitUntilStoredOn(t, [blindPeer], base.view)
+  for (const core of [base.local, ...base.views()]) {
+    await waitUntilStoredOn(t, [blindPeer], core)
+  }
 
   await client.close()
+  await base.close()
   await swarm.destroy()
 
   const { swarm: readerSwarm, store: readerStore } = await setupPeer(t, bootstrap)
+  const { base: reader } = await loadAutobase(t, readerStore, base.local.key)
   readerSwarm.joinPeer(blindPeer.publicKey)
-  const reader = readerStore.get({ key: base.view.key, valueEncoding: 'json' })
-  t.alike(await reader.get(1), { block: 1 }, 'read the view from the blind peer')
+
+  await assertUntilOk(
+    t,
+    async () => {
+      await reader.update()
+      return reader.view.length === 2 && (await reader.view.get(1)).block === 1
+    },
+    'read the autobase from the blind peer'
+  )
 })
 
 test('autobase - client can use a blind-peer to add an autobase', async (t) => {
