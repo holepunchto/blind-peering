@@ -7,9 +7,41 @@ const {
   createClient,
   sleep,
   waitUntil,
+  waitUntilStoredOn,
+  assertUntilIs,
   recordAddedKeys
 } = require('./helpers')
 const { once } = require('events')
+
+test('autobee - another peer reads an added autobee from the blind peer', async (t) => {
+  const { bootstrap, blindPeer, swarm, bee, client } = await setupAutobee(t)
+
+  await client.addAutobee(bee, [blindPeer.publicKey])
+  await bee.append(JSON.stringify({ block: 2 }))
+  await waitUntilStoredOn(t, [blindPeer], bee.local)
+  await waitUntilStoredOn(t, [blindPeer], bee.bee.core)
+  await waitUntilStoredOn(t, [blindPeer], bee.system.bee.core)
+
+  await client.close()
+  await bee.close()
+  await swarm.destroy() // only the blind peer has the autobee now
+
+  const { swarm: readerSwarm, bee: reader } = await setupAutobeeHolder(t, bootstrap, bee.key)
+  await readerSwarm.flush()
+  t.absent(await reader.view.get(b4a.from('latest')), 'no data before joining the blind peer')
+
+  readerSwarm.joinPeer(blindPeer.publicKey)
+
+  await assertUntilIs(
+    t,
+    async () => {
+      const node = await reader.view.get(b4a.from('latest'))
+      return node && JSON.parse(node.value).block
+    },
+    2,
+    'read the autobee from the blind peer'
+  )
+})
 
 test('autobee - client can use a blind-peer to add an autobee', async (t) => {
   const { blindPeer, client, bee } = await setupAutobee(t)

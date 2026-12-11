@@ -3,7 +3,6 @@ const HyperDHT = require('hyperdht')
 const Corestore = require('corestore')
 const tmpDir = require('test-tmp')
 const b4a = require('b4a')
-const crypto = require('hypercore-crypto')
 const Client = require('../../index.js')
 const Hyperswarm = require('hyperswarm')
 const Autobase = require('autobase')
@@ -107,21 +106,22 @@ async function initBlindPeer(t, bootstrap, opts = {}) {
   return { blindPeer }
 }
 
-async function getBlindPeerStoredLength(blindPeer, key) {
-  const [info] = await blindPeer.store.storage.getInfos([crypto.discoveryKey(key)])
-  return info?.head?.length ?? 0
-}
-
-function waitUntilStoredOn(t, blindPeers, core, count = blindPeers.length) {
+function waitUntilStoredOn(t, blindPeers, core) {
   return waitUntil(
     t,
     async () => {
       const lengths = await Promise.all(
-        blindPeers.map((blindPeer) => getBlindPeerStoredLength(blindPeer, core.key))
+        blindPeers.map(async (blindPeer) => {
+          const session = blindPeer.store.get({ key: core.key })
+          await session.ready()
+          const length = session.contiguousLength
+          await session.close()
+          return length
+        })
       )
-      return lengths.filter((length) => length === core.length).length === count
+      return lengths.every((length) => length === core.length)
     },
-    `the core is stored on ${count} blind peers`
+    'the core is stored on the blind peers'
   )
 }
 
@@ -263,7 +263,6 @@ module.exports = {
   loadAutobase,
   setupAutobaseHolder,
   setupAutobeeHolder,
-  getBlindPeerStoredLength,
   getPeer,
   waitUntilStoredOn,
   sleep,
