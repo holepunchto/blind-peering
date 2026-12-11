@@ -8,7 +8,6 @@ const {
   setupPeer,
   loadAutobase,
   setupAutobaseHolder,
-  getBlindPeerStoredLength,
   waitUntilStoredOn,
   createClient,
   getPeer,
@@ -108,7 +107,7 @@ test('autobase - adding autobase cores only results in replication sessions if t
   blindPeer.off('add-core', onaddcore)
 
   t.is(blindPeer.stats.activations, 6, '3 views and all 3 indexer core activated')
-  await waitForCoresDownloaded(blindPeer, activated)
+  for (const core of activated) await waitUntilStoredOn(t, [blindPeer], core)
 
   // 2nd time, everything is already known (no change in autobase state)
   // Re-opening needed, else it won't be added again by the client
@@ -129,12 +128,8 @@ test('autobase - adding autobase cores only results in replication sessions if t
 
   await client.addAutobase(indexer, [blindPeer.publicKey])
 
-  await assertUntilIs(
-    t,
-    () => getBlindPeerStoredLength(blindPeer, indexer.local.key),
-    indexer.local.length,
-    'after add core they both know the same length'
-  )
+  await waitUntilStoredOn(t, [blindPeer], indexer.local)
+  t.pass('after add core they both know the same length')
 })
 
 test('autobase - blind-peering respects max batch options for the writer cores', async (t) => {
@@ -502,16 +497,4 @@ async function getWakeupPeer(t, bootstrap, indexer) {
   const client = createClient(t, swarm.dht, store, { ...batchOpts, wakeup: base.wakeupProtocol })
 
   return { client, base, store, swarm }
-}
-
-async function waitForCoresDownloaded(blindPeer, cores) {
-  await Promise.all(
-    cores.map(async ({ key, length }) => {
-      const core = blindPeer.store.get({ key })
-      await core.ready()
-      while (core.contiguousLength < length) await once(core, 'download')
-      await core.close()
-    })
-  )
-  await blindPeer.flush()
 }
