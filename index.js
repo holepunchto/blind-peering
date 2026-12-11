@@ -1,18 +1,18 @@
-const BlindPeerMuxer = require('blind-peer-muxer')
-const xorDistance = require('xor-distance')
 const b4a = require('b4a')
-const hcCrypto = require('hypercore-crypto')
-const ID = require('hypercore-id-encoding')
-const HyperDHTAddress = require('hyperdht-address')
-const safetyCatch = require('safety-catch')
 const BucketRateLimiter = require('bucket-rate-limit')
-const Backoff = require('./lib/backoff.js')
+const hcCrypto = require('hypercore-crypto')
+const HyperDHTAddress = require('hyperdht-address')
 const os = require('os')
+const safetyCatch = require('safety-catch')
+const SuspendResource = require('suspend-resource')
 const { version } = require('./package.json')
+const BlindPeer = require('./lib/blind-peer.js')
+const CoreTracker = require('./lib/core.js')
+const AutobaseTracker = require('./lib/autobase.js')
+const AutobeeTracker = require('./lib/autobee.js')
+const BlindPeeringError = require('./lib/errors.js')
+const pickClosest = require('./lib/pick.js')
 
-const DEFAULT_BACKOFF = [
-  0, 1000, 1000, 1000, 2000, 2000, 3000, 3000, 5000, 5000, 15000, 30000, 60000
-]
 const MAX_BATCH_MIN = 3
 const MAX_BATCH_MAX = 9
 const BATCH_IDLE_WAIT = 2000
@@ -21,15 +21,16 @@ const NOTIFICATION_CAPACITY = 10
 const NOTIFICATION_INTERVAL = 1000
 const NOTIFICATION_TIMEOUT = 10_000
 
-class BlindPeering {
+class BlindPeering extends SuspendResource {
+  /**
+   * @param {import('hyperdht')} dht
+   * @param {import('corestore')} store
+   */
   constructor(dht, store, opts = {}) {
     const {
       suspended = false,
       wakeup = null,
-      keys = [],
-      blindPeers = [],
       gcWait = 2000,
-      pick = 2,
       relayThrough = null,
       maxBatchMin = MAX_BATCH_MIN,
       maxBatchMax = MAX_BATCH_MAX,
@@ -45,23 +46,21 @@ class BlindPeering {
       skipConnectionMetadata = false
     } = opts
 
+    super({ suspended })
+
     this.dht = dht
     this.store = store
-    this.suspended = suspended
-    this.closed = false
     this.wakeup = wakeup
+    /** @type {Map<string, BlindPeer>} */
     this.blindPeers = new Map()
-
-    // TODO: on a next major, get rid of all the work arounds
-    // for making it support both hyperdht-encoded addresses
-    // and straight keys (by always using hyperdht-encoded ones)
-    this.blindPeerInfos = null // set below
-
-    if (blindPeers?.length) this.setBlindPeers(blindPeers)
-    else this.setKeys(keys)
+    /** @type {Map<string, CoreTracker>} */
+    this.cores = new Map()
+    /** @type {Map<object, AutobaseTracker>} */
+    this.bases = new Map()
+    /** @type {Map<object, AutobeeTracker>} */
+    this.bees = new Map()
 
     this.gcWait = gcWait
-    this.pick = pick
     this.relayThrough = relayThrough
     this.maxBatchMin = maxBatchMin
     this.maxBatchMax = maxBatchMax
@@ -79,9 +78,18 @@ class BlindPeering {
     }
 
     this.stats = {
-      addAutobase: 0,
       addCore: 0,
+      addAutobase: 0,
+      addAutobee: 0,
+      sendNotification: 0,
       addCoresTx: 0,
+      addCoresTxRetries: 0,
+      coreTrackersCreated: 0,
+      coreTrackersDestroyed: 0,
+      autobaseTrackersCreated: 0,
+      autobaseTrackersDestroyed: 0,
+      autobeeTrackersCreated: 0,
+      autobeeTrackersDestroyed: 0,
       notificationsTx: 0
     }
 
@@ -92,223 +100,120 @@ class BlindPeering {
       this._handshake.clientVersion = client?.version
       this._handshake.osPlatform = os.platform()
     }
-    this._gc = new Set()
+    /** @type {Map<BlindPeer, { idleTicks: number, uploaded: number }>} */
+    this._gc = new Map()
     this._gcTimer = null
-    this._runGCBound = this._runGC.bind(this)
-    this._bumpBound = this.bump.bind(this)
 
-    this.dht.on('network-change', this._bumpBound)
-  }
-
-  bump() {
-    for (const peer of this.blindPeers.values()) {
-      peer.bump()
+    this._onDhtClose = () => this.close()
+    this._onNetworkChange = () => {
+      for (const peer of this.blindPeers.values()) peer.onnetworkchange()
     }
+    this.dht.on('close', this._onDhtClose)
+    this.dht.on('network-change', this._onNetworkChange)
   }
 
-  get keys() {
-    return Array.from(this.blindPeerInfos.map(({ key }) => key))
-  }
-
-  setKeys(keys) {
-    this.setBlindPeers(keys.map((key) => ({ key })))
-  }
-
-  setBlindPeers(blindPeers) {
-    this.blindPeerInfos = toBlindPeerInfos(blindPeers)
-
-    const uniqueCores = new Map()
-    const uniqueBases = new Map()
-    for (const bp of this.blindPeers.values()) {
-      for (const [core, info] of bp.cores) {
-        uniqueCores.set(core, info)
-      }
-      for (const [base, info] of bp.bases) {
-        uniqueBases.set(base, info)
-      }
-    }
-
-    for (const [core, info] of uniqueCores) {
-      this.addCoreBackground(core, info)
-    }
-    for (const [base, info] of uniqueBases) {
-      this.addAutobaseBackground(base, info)
-    }
-  }
-
-  suspend() {
-    this.suspended = true
-    this._stopGC()
-
-    const suspending = []
-    for (const bp of this.blindPeers.values()) {
-      suspending.push(bp.suspend())
-    }
-    return Promise.all(suspending)
-  }
-
-  resume() {
-    this.suspended = false
-    if (this._gc.size) this._startGC()
-
-    const resuming = []
-    for (const bp of this.blindPeers.values()) {
-      resuming.push(bp.resume())
-    }
-    return Promise.all(resuming)
-  }
-
-  _addGC(peer) {
-    peer.gc = 1
-
-    const empty = this._gc.size === 0
-    this._gc.add(peer)
-
-    if (empty) this._startGC()
-  }
-
-  _removeGC(peer) {
-    peer.gc = 0
-    this._gc.delete(peer)
-  }
-
-  _startGC() {
-    if (this._gcTimer) clearInterval(this._gcTimer)
-    this._gcTimer = setInterval(this._runGCBound, this.gcWait)
-    if (this._gcTimer.unref) this._gcTimer.unref()
-  }
-
-  _stopGC() {
-    if (!this._gcTimer) return
-    clearInterval(this._gcTimer)
-    this._gcTimer = null
-  }
-
-  async addAutobase(
-    auto,
-    {
-      target,
-      referrer,
-      priority,
-      announce,
-      additionalViews,
-      pick = this.pick,
-      keys = null,
-      blindPeers = null
-    } = {}
-  ) {
-    const mirrors = this._getMirrors(blindPeers, keys)
-
-    await auto.ready()
-    if (auto.closing || this.closed) return
-
-    if (!target) target = auto.wakeupCapability.key
-    if (!referrer) referrer = target
-
-    const all = []
-
-    for (const mirror of getClosestMirrorList(target, mirrors, pick)) {
-      const peer = this._getBlindPeer(mirror.encodedKey)
-      peer.addAutobase(auto, { target, referrer, priority, announce, additionalViews, pick })
-      all.push(peer)
-    }
-
-    for (const peer of all) await peer.connecting
-  }
-
-  _runGC() {
-    const close = []
-    for (const peer of this._gc) {
-      const uploaded = peer.channel ? getBlocksUploadedTo(peer.channel.stream) : 0
-      if (uploaded !== peer.uploaded) {
-        peer.uploaded = uploaded
-        peer.gc = peer.gc < 2 ? 1 : peer.gc - 1
-        continue
-      }
-      peer.gc++
-      // 10 strikes is ~4-8s of inactivity
-      if (peer.gc >= 4) close.push(peer)
-    }
-
-    for (const peer of close) {
-      const id = b4a.toString(peer.remotePublicKey, 'hex')
-      this.blindPeers.delete(id)
-      peer.destroy()
-      this._gc.delete(peer)
-    }
-
-    if (this._gc.size === 0) this._stopGC()
-  }
-
-  _getMirrors(blindPeers, keys) {
-    if (blindPeers) return toBlindPeerInfos(blindPeers)
-    if (keys) return toBlindPeerInfos(keys.map((key) => ({ key })))
-    return this.blindPeerInfos
-  }
-
-  _getBlindPeer(encodedKey) {
-    const id = b4a.toString(encodedKey, 'hex')
-    let peer = this.blindPeers.get(id)
-    if (peer) return peer
-    peer = new BlindPeer(this, encodedKey, { backoffResetWait: this.backoffResetWait })
-    this.blindPeers.set(id, peer)
-    return peer
-  }
-
-  addAutobaseBackground(auto, opts) {
-    this.addAutobase(auto, opts).catch(safetyCatch)
-  }
-
-  async addCore(
-    core,
-    { target, referrer, priority, announce, pick = this.pick, keys = null, blindPeers = null } = {}
-  ) {
-    const mirrors = this._getMirrors(blindPeers, keys)
-
+  /**
+   * @param {import('hypercore')} core
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addCore(core, blindPeers, { referrer = null, priority = 0 } = {}) {
     await core.ready()
-    if (core.closing || this.closed) return
+    if (core.closing) throw BlindPeeringError.CORE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
-    if (!target) target = core.key
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
 
-    const all = []
-
-    for (const mirror of getClosestMirrorList(target, mirrors, pick)) {
-      const peer = this._getBlindPeer(mirror.encodedKey)
-      peer.addCore(core, { target, referrer, priority, announce, pick })
-      all.push(peer)
+    const key = b4a.toString(core.key, 'hex')
+    let tracker = this.cores.get(key)
+    if (!tracker) {
+      tracker = new CoreTracker(this, core)
+      this.cores.set(key, tracker)
     }
 
-    for (const peer of all) await peer.connecting
+    await Promise.all(peers.map((peer) => peer.addCore(tracker, { referrer, priority })))
   }
 
-  addCoreBackground(core, opts) {
-    this.addCore(core, opts).catch(safetyCatch)
+  addCoreBackground(core, blindPeers, opts) {
+    this.addCore(core, blindPeers, opts).catch(safetyCatch)
   }
 
+  /**
+   * @param {import('autobase')} base
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobase(base, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await base.ready()
+    if (base.closing) throw BlindPeeringError.AUTOBASE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bases.get(base)
+    if (!tracker) {
+      tracker = new AutobaseTracker(this, base)
+      this.bases.set(base, tracker)
+    }
+
+    referrer ??= base.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobase(tracker, { referrer, priority })))
+  }
+
+  addAutobaseBackground(base, blindPeers, opts) {
+    this.addAutobase(base, blindPeers, opts).catch(safetyCatch)
+  }
+
+  /**
+   * @param {import('autobee')} bee
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
+  async addAutobee(bee, blindPeers, { referrer = null, priority = 1 } = {}) {
+    await bee.ready()
+    if (bee.closing) throw BlindPeeringError.AUTOBEE_CLOSED()
+    if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
+
+    const peers = this._getBlindPeers(blindPeers)
+    if (peers.length === 0) return
+
+    let tracker = this.bees.get(bee)
+    if (!tracker) {
+      tracker = new AutobeeTracker(this, bee)
+      this.bees.set(bee, tracker)
+    }
+
+    referrer ??= bee.wakeupCapability.key
+    await Promise.all(peers.map((peer) => peer.addAutobee(tracker, { referrer, priority })))
+  }
+
+  addAutobeeBackground(bee, blindPeers, opts) {
+    this.addAutobee(bee, blindPeers, opts).catch(safetyCatch)
+  }
+
+  /**
+   * @param {import('hypercore')} core
+   * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
+   */
   async sendNotification(
     core,
+    blindPeers,
     {
       roomKey = null,
       roomDiscoveryKey = null,
       index = null,
       upgrade = null,
-      target = null,
-      keys = null,
-      blindPeers = null,
       extra = null,
       appId = null
     } = {}
   ) {
+    this.stats.sendNotification++
     await this._waitNotificationRateLimit()
 
-    const mirrors = this._getMirrors(blindPeers, keys)
-
     await core.ready()
-    if (core.closing || this.closed) return { length: 0 }
+    if (core.closing || this.closing) return { length: 0 }
 
     roomKey ??= core.key
     roomDiscoveryKey ??= hcCrypto.discoveryKey(roomKey)
-    target ??= core.key
     index ??= core.length - 1
 
     const request = {
@@ -325,10 +230,8 @@ class BlindPeering {
       appId
     }
 
-    const closestMirrors = getClosestMirrorList(target, mirrors, this.pick)
-    const peers = closestMirrors.map((mirror) => this._getBlindPeer(mirror.encodedKey))
     // shuffle peers for random selection, giving priority to connected ones
-    const sortedPeers = peers
+    const sortedPeers = this._getBlindPeers(blindPeers)
       .map((peer) => ({ peer, rand: Math.random() }))
       .sort((lhs, rhs) => {
         if (lhs.peer.connected === rhs.peer.connected) return rhs.rand - lhs.rand
@@ -343,16 +246,16 @@ class BlindPeering {
         const res = await peer.sendNotification(request)
         return res ?? { length: 0 }
       } catch (e) {
-        if (this.closed) return { length: 0 }
+        if (this.closing) return { length: 0 }
         safetyCatch(e)
         errors.push(e)
       }
     }
-    throw new AggregateError(errors, 'No peers available')
+    throw BlindPeeringError.NOTIFICATION_FAILED(errors)
   }
 
-  sendNotificationBackground(core, opts) {
-    this.sendNotification(core, opts).catch(safetyCatch)
+  sendNotificationBackground(core, blindPeers, opts) {
+    this.sendNotification(core, blindPeers, opts).catch(safetyCatch)
   }
 
   async _waitNotificationRateLimit() {
@@ -361,7 +264,7 @@ class BlindPeering {
     let timer
     const totalTimeoutAbort = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        reject(new Error('Timed out'))
+        reject(BlindPeeringError.NOTIFICATION_RATE_LIMITED())
       }, this.notificationRate.timeout)
       timer.unref()
     })
@@ -371,670 +274,113 @@ class BlindPeering {
     clearTimeout(timer)
   }
 
-  close() {
-    if (this.closed) return
+  async _close() {
     this._stopGC()
-    this._gc = new Set()
-    this.dht.off('network-change', this._bumpBound)
     this.notificationRate.limiter?.destroy()
-    for (const peer of this.blindPeers.values()) peer.destroy()
+    this.dht.off('close', this._onDhtClose)
+    this.dht.off('network-change', this._onNetworkChange)
+    for (const peer of this.blindPeers.values()) {
+      peer.destroy(BlindPeeringError.BLIND_PEERING_CLOSED())
+    }
     this.blindPeers.clear()
-    this.closed = true
-    return Promise.resolve() // atm nothing async but keep signature
-  }
-}
-
-class BlindPeer {
-  constructor(peering, remotePublicKey, { backoffResetWait }) {
-    this.peering = peering
-    this.remotePublicKey = remotePublicKey
-    this.gc = 0
-    this.uploaded = 0
-    this.connects = 0
-    this.pendingNotifications = 0
-    this.cores = new Map()
-    this.bases = new Map()
-
-    this.channel = null
-    this.socket = null
-    this.connected = false
-    this.connecting = null
-    this.suspended = peering.suspended
-    this.destroyed = false
-    this.needsFlush = false
-    this.backoff = new Backoff(DEFAULT_BACKOFF)
-    this.backoffResetWait = backoffResetWait
-
-    this._pendingFlushes = new Map()
+    this.cores.clear()
+    this.bases.clear()
+    this.bees.clear()
+    this._gc.clear()
   }
 
-  async suspend() {
-    if (this.suspended) return
-    this.suspended = true
-    this.backoff.destroy()
-    if (this.channel) this.channel.close()
-    if (this.socket) this.socket.destroy()
-    if (this.connecting) await this.connecting
+  async _suspend() {
+    this._stopGC()
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.suspend()))
   }
 
-  async resume() {
-    if (!this.suspended) return
-    this.suspended = false
-    this.backoff = new Backoff(DEFAULT_BACKOFF)
-    this.update()
+  async _resume() {
+    this._startGC()
+    await Promise.all([...this.blindPeers.values()].map((peer) => peer.resume()))
   }
 
-  bump({ force = false } = {}) {
-    if (this.suspended || this.destroyed) return
-    if (force && this.channel) this.channel.close()
-    else if (this.socket) this.socket.sendKeepAlive()
-    const backoff = this.backoff
-    this.backoff = new Backoff(DEFAULT_BACKOFF)
-    backoff.destroy()
-    this.update()
+  _addGC(peer) {
+    if (this._gc.has(peer)) return
+    this._gc.set(peer, { idleTicks: 0, uploaded: getBlocksUploadedTo(peer.channel?.stream) })
+    this._startGC()
   }
 
-  async connect() {
-    if (this.connecting) return this.connecting
-    if (this.connected) return
-
-    this.connecting = this._connect()
-
-    try {
-      await this.connecting
-    } finally {
-      this.connecting = null
-    }
+  _removeGC(peer) {
+    this._gc.delete(peer)
+    if (!this._gc.size) this._stopGC()
   }
 
-  _backgroundConnect() {
-    this.connect().catch(safetyCatch)
+  _startGC() {
+    if (this._gcTimer || this.closing || this.shouldBeSuspended || !this._gc.size) return
+    this._gcTimer = setInterval(() => this._runGC(), this.gcWait)
   }
 
-  _active() {
-    return !this.destroyed && !this.suspended && !this.peering.dht.destroyed && this.hasRef()
+  _stopGC() {
+    clearInterval(this._gcTimer)
+    this._gcTimer = null
   }
 
-  async _connect() {
-    this.connects++
-    this.needsFlush = true
-
-    for (let runs = 0; this._active(); runs++) {
-      await this.backoff.run()
-      if (!this._active()) break
-
-      const socket = this.peering.dht.connect(this.remotePublicKey, {
-        keyPair: this.peering.keyPair,
-        relayThrough: this.peering.relayThrough
-      })
-
-      const channel = new BlindPeerMuxer(socket, {
-        handshake: this.peering._handshake,
-        onclose: (remote) => {
-          const connected = this.connected
-          socket.destroy()
-          this.connected = false
-          if (connected && this._active()) this._backgroundConnect()
-        }
-      })
-
-      // always set this so we can nuke it if we want
-      this.socket = socket
-      this.channel = channel
-      this.onstream(socket)
-
-      await socket.opened
-
-      // check if all is good
-      if (!socket.destroying && !socket.destroyed) {
-        this.connected = true
-        break
-      }
-    }
-
-    if (!this.connected || !this._active()) {
-      this.connected = false
-      if (this.channel) this.channel.close()
-      return
-    }
-
-    const connectAttempt = this.connects
-    setTimeout(() => {
-      if (this.destroyed) return
-      const stayedConnected = connectAttempt === this.connects
-      if (stayedConnected) this.backoff.reset() // Otherwise the connection probably errored, so avoid reconnect loop
-    }, this.backoffResetWait).unref()
-    this.update()
-  }
-
-  hasRef() {
-    return this.cores.size + this.bases.size > 0 || this.pendingNotifications > 0
-  }
-
-  _flushCore(core, info) {
-    const batch = {
-      priority: info.priority,
-      referrer: info.referrer,
-      announce: info.announce,
-      cores: [],
-      visited: new Set()
-    }
-
-    addCore(batch, core.key, core.length)
-    info.flushed = this.connects
-    this._sendCores(batch)
-  }
-
-  _flushAutobase(auto, info, visited = new Set()) {
-    if (info.isBee && !info.views) {
-      info.flushed = this.connects
-      return
-    }
-
-    const viewBatch = {
-      priority: info.priority,
-      referrer: null,
-      announce: info.announce,
-      cores: info.views || [],
-      visited
-    }
-
-    const writerBatch = {
-      priority: info.priority,
-      referrer: info.referrer,
-      announce: info.announce,
-      cores: info.writers || [],
-      visited
-    }
-
-    if (!info.views) {
-      addViewCores(viewBatch, auto)
-      addWriterCores(writerBatch, auto, this.peering.maxBatchMin, this.peering.maxBatchMax)
-    }
-
-    info.flushed = this.connects
-
-    this._sendCores(writerBatch)
-    this._sendCores(viewBatch)
-  }
-
-  _flush() {
-    if (!this.connected) return
-
-    this.needsFlush = false
-
-    const total = this.cores.size + this.bases.size
-
-    if (total > 1) this.channel.cork()
-
-    for (const [core, info] of this.cores) {
-      if (info.flushed === this.connects) continue
-      this._flushCore(core, info)
-    }
-
-    for (const [auto, info] of this.bases) {
-      if (info.flushed === this.connects) continue
-      this._flushAutobase(auto, info)
-    }
-
-    if (total > 1) this.channel.uncork()
-  }
-
-  _sendCores(batch) {
-    if (!batch.cores.length) return
-    this.channel.requestAddCores(batch).catch(safetyCatch) // TODO use this response for dedup
-    this.peering.stats.addCoresTx++
-  }
-
-  update() {
-    if (this.destroyed || this.suspended || this.peering.dht.destroyed) return
-
-    if (this.hasRef() && !this.connected) {
-      this._backgroundConnect()
-    }
-
-    if (this.connected && this.needsFlush) {
-      this._flush()
-    }
-
-    if (this.hasRef()) {
-      if (this.gc) this.peering._removeGC(this)
-    } else {
-      if (!this.gc) this.peering._addGC(this)
-    }
-  }
-
-  onstream(stream) {
-    this.peering.store.replicate(stream)
-    if (this.peering.wakeup) this.peering.wakeup.addStream(stream)
-  }
-
-  addCore(core, { target, referrer = null, priority = 0, announce = false, pick } = {}) {
-    let info = this.cores.get(core)
-    // We never override existing info if it already exists
-    // so the first addCore chooses all properties
-
-    if (info) {
-      // Handles an edge case when both sides have a corestore in passive mode,
-      // or core is in passive mode, and the core length changed,
-      // in which case we need to explicitly send a new request to make
-      // the blind-peer activate replication with us
-      if (core.length === info.lastAddedLength) return
-      const isReplicating = core.peers.some((peer) =>
-        b4a.equals(peer.remotePublicKey, this.remotePublicKey)
-      )
-      if (isReplicating) return // Normal case
-    } else {
-      info = {
-        priority,
-        announce,
-        referrer,
-        target,
-        pick,
-        flushed: 0,
-        lastAddedLength: core.length,
-        destroy: () => {
-          this.cores.delete(core)
-          this.update()
-          core.off('close', onclose)
-        }
-      }
-
-      this.cores.set(core, info)
-
-      const onclose = () => {
-        info.destroy()
-      }
-      core.on('close', onclose)
-    }
-
-    this.peering.stats.addCore++
-    info.lastAddedLength = core.length
-    if (this.connected) this._flushCore(core, info)
-
-    this.update()
-  }
-
-  addAutobase(auto, { target, referrer = null, priority = 1, announce = false, pick } = {}) {
-    if (this.bases.has(auto)) return
-    this.peering.stats.addAutobase++
-
-    const info = {
-      priority,
-      announce,
-      referrer,
-      target,
-      pick,
-      isBee: !auto.core,
-      views: null,
-      writers: null,
-      flushed: 0,
-      flushedWriterBatch: false,
-      flushTimeout: null,
-      maxTimeout: null,
-      cleanup: () => {
-        this._pendingFlushes.delete(auto)
-        clearTimeout(info.flushTimeout)
-        clearTimeout(info.maxTimeout)
-        auto.off('writer', onwriter)
-      }
-    }
-    info.destroy = () => {
-      info.cleanup() // We can't reasonably flush anymore: no guarantees on core lengths etc of closed cores
-      this.bases.delete(auto)
-      this.update()
-      auto.off('close', onclose)
-      auto.off('appending', onappending)
-      auto.off('anchor', onanchor)
-      auto.core?.off('migrate', onmigrate)
-    }
-
-    this.bases.set(auto, info)
-
-    const visited = new Set() // to avoid duplicates when sending the writer batch
-    const writers = new Set()
-    const pendingWriters = new Set()
-
-    let recursive = false // true once a recursive cores call has finished
-    let bumps = 0
-
-    const queueFlush = () => {
-      clearTimeout(info.flushTimeout)
-      info.flushTimeout = setTimeout(flushWriterBatch, this.peering.batchIdleWait)
-    }
-
-    const flushOrUpdate = () => {
-      if (this.connected) {
-        this._flushAutobase(auto, info, visited)
-      } else {
-        this.update()
-      }
-    }
-
-    const onanchor = (anchor, link) => {
-      if (auto.local && auto.local.key && b4a.equals(auto.local.key, link.key)) {
-        pendingWriters.add(b4a.toString(anchor.key, 'hex'))
-        queueFlush()
-      }
-    }
-
-    const onwriter = (w) => {
-      // if it's a static core we must queue now for flushing cause no one else will
-      if (isStaticCore(w.core)) {
-        pendingWriters.add(b4a.toString(w.core.key, 'hex'))
-        queueFlush()
-        return
-      }
-      if (!info.isBee) queueFlush()
-    }
-
-    const onclose = () => {
-      info.destroy()
-    }
-
-    const bump = async () => {
-      bumps++
-
-      while (!this.peering.closed && bumps === 1) {
-        try {
-          const cores = await auto.cores({
-            wait: true,
-            all: true,
-            local: true,
-            recursive,
-            timeout: recursive ? 10_000 : 0
-          })
-
-          await oncores(cores)
-
-          if (!this.peering.closed && !recursive && (await auto.isLocalTrusted?.())) {
-            const rcores = await auto.cores({
-              wait: true,
-              all: true,
-              local: true,
-              recursive: true,
-              timeout: 10_000
-            })
-
-            await oncores(rcores)
-            recursive = true
-          }
-        } catch (err) {
-          safetyCatch(err)
-        }
-
-        if (bumps === 1) break
-        bumps = 1
-      }
-
-      if (bumps === 1) bumps = 0
-    }
-
-    const oncores = async (cores) => {
-      if (this.peering.closed) return
-
-      let updated = false
-
-      for (const key of cores.views) {
-        const size = visited.size
-        const id = b4a.toString(key, 'hex')
-        visited.add(id)
-        if (visited.size !== size) updated = true
-      }
-      for (const key of cores.writers) {
-        const size = visited.size
-        const id = b4a.toString(key, 'hex')
-        visited.add(id)
-        if (visited.size !== size) updated = true
-      }
-
-      for (const id of pendingWriters) {
-        const size = visited.size
-        visited.add(id)
-        if (visited.size === size) continue
-        updated = true
-        const key = b4a.from(id, 'hex')
-        cores.writers.push(key)
-      }
-
-      pendingWriters.clear()
-      if (!updated) return
-
-      const storage = this.peering.store.storage
-      const settings = { auth: false, head: true, hints: false }
-      const viewInfo = await storage.getInfos(cores.views.map(hcCrypto.discoveryKey), settings)
-      const writerInfo = await storage.getInfos(cores.writers.map(hcCrypto.discoveryKey), settings)
-      if (this.peering.closed) return
-
-      info.views = []
-      info.writers = []
-
-      for (let i = 0; i < viewInfo.length; i++) {
-        const head = viewInfo[i] ? viewInfo[i].head : null
-        info.views.push({ key: cores.views[i], length: head ? head.length : 0 })
-      }
-      for (let i = 0; i < writerInfo.length; i++) {
-        const head = writerInfo[i] ? writerInfo[i].head : null
-        info.writers.push({ key: cores.writers[i], length: head ? head.length : 0 })
-      }
-
-      flushOrUpdate()
-    }
-
-    const onmigrate = () => {
-      // TODO: cleanly
-      // Context: the views have not yet rotated after 'migrate' triggers. For that, we need to wait for the 'reboot' event.
-      // But 'reboot' is emitted for more reasons than just migration, so directly listening on it overtriggers.
-      // This hack makes it so that in practice we only flush after the reboot
-      setTimeout(() => {
-        if (this.peering.closed) return
-        if (auto.closed) return
-
-        if (info.isBee) {
-          bump()
-          return
-        }
-
-        flushOrUpdate()
-      }, 500).unref()
-    }
-
-    const flushWriterBatch = () => {
-      if (this.destroyed) return
-
-      if (info.isBee) {
-        bump()
-      } else {
-        if (info.flushedWriterBatch) return
-        info.flushedWriterBatch = true
-        info.cleanup()
-        flushOrUpdate()
-      }
-    }
-
-    auto.on('appending', onappending)
-    auto.on('close', onclose)
-
-    if (info.isBee) {
-      bump()
-    } else {
-      auto.core.on('migrate', onmigrate)
-    }
-
-    if (this.connected) {
-      // TODO: look into passing visited for the not-connected case (to dedup writers for that case too)
-      this._flushAutobase(auto, info, visited)
-    }
-
-    if (!info.isBee) {
-      // Optimisation: schedule a second flush for any additional writer cores we discover
-      // Note: we only do this once. Writers appearing later need to be added by others
-      this._pendingFlushes.set(auto, info)
-      info.maxTimeout = setTimeout(flushWriterBatch, this.peering.batchMaxWait)
-      info.flushTimeout = null
-    }
-
-    auto.on('writer', onwriter)
-    auto.on('anchor', onanchor)
-
-    this.update()
-
-    function onappending(batch) {
-      const last = batch[batch.length - 1]
-      if (last.trusted && last.trusted.length > 0) {
-        const id = b4a.toString(last.trusted[0].key, 'hex')
-        if (writers.has(id)) return
-        writers.add(id)
-        onmigrate()
+  _runGC() {
+    for (const [peer, state] of this._gc) {
+      const uploaded = getBlocksUploadedTo(peer.channel?.stream)
+      if (uploaded !== state.uploaded) {
+        state.uploaded = uploaded
+        state.idleTicks = 0
+      } else if (++state.idleTicks >= 3) {
+        this._removeGC(peer)
+        this.blindPeers.delete(peer.key)
+        peer.destroy()
       }
     }
   }
 
-  async sendNotification(request) {
-    this.pendingNotifications++
-    this.update()
-    try {
-      if (!this.connected) {
-        // Don’t wait for the full retry duration. Fail fast so the caller can switch to another blind-peer
-        let timeout = null
+  /**
+   * @param {Array<Uint8Array>} blindPeers HyperDHTAddress encoded buffers
+   * @returns {Array<BlindPeer>}
+   */
+  _getBlindPeers(blindPeers) {
+    const keys = blindPeers.map((address) =>
+      b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
+    )
 
-        try {
-          await Promise.race([
-            this.connect(),
-            new Promise((resolve, reject) => {
-              timeout = setTimeout(() => {
-                reject(new Error('Timed out'))
-              }, 5_000)
-              timeout.unref()
-            })
-          ])
-        } finally {
-          clearTimeout(timeout)
-        }
-      }
-      if (!this.connected) throw new Error('Could not connect')
-      const response = await this.channel.requestSendNotification(request)
-      this.peering.stats.notificationsTx++
-      return response
-    } finally {
-      this.pendingNotifications--
-      this.update()
-    }
+    return keys.map((key, i) => {
+      let peer = this.blindPeers.get(key)
+      if (peer) return peer
+      peer = new BlindPeer(this, key, blindPeers[i])
+      this.blindPeers.set(key, peer)
+      return peer
+    })
   }
-
-  destroy() {
-    this.destroyed = true
-    for (const info of this.cores.values()) info.destroy()
-    for (const info of this.bases.values()) info.destroy()
-    this.backoff.destroy()
-    if (this.channel) this.channel.close()
-    if (this.socket) this.socket.destroy()
-  }
-}
-
-module.exports = BlindPeering
-
-function addWriterCores(batch, auto, maxBatchMin, maxBatchMax) {
-  addCore(batch, auto.local.key, auto.local.length)
-
-  const overflow = []
-  const priorityOverflow = []
-  for (const writer of auto.activeWriters) {
-    // remoteContiguousLength === 0 means no peer we ever met acknowledged they have the first block
-    if (
-      isStaticCore(writer.core) ||
-      writer.core.remoteContiguousLength === 0 ||
-      batch.cores.length < maxBatchMin
-    ) {
-      addCore(batch, writer.core.key, writer.core.length)
-    } else {
-      // No peer we ever met acknowledged they have all blocks (meaning blind peer needs to download it)
-      if (writer.core.length > writer.core.remoteContiguousLength) {
-        priorityOverflow.push(writer.core)
-      } else {
-        overflow.push(writer.core)
-      }
-    }
-  }
-
-  for (let i = 0; i < priorityOverflow.length && batch.cores.length < maxBatchMax; i++) {
-    const next = i + Math.floor(Math.random() * (priorityOverflow.length - i))
-    const core = priorityOverflow[next]
-    addCore(batch, core.key, core.length)
-    priorityOverflow[next] = priorityOverflow[i]
-  }
-
-  for (let i = 0; i < overflow.length && batch.cores.length < maxBatchMax; i++) {
-    const next = i + Math.floor(Math.random() * (overflow.length - i))
-    const core = overflow[next]
-    addCore(batch, core.key, core.length)
-    overflow[next] = overflow[i]
-  }
-}
-
-function addViewCores(batch, auto) {
-  for (const view of auto.views()) {
-    addCore(batch, view.key, view.signedLength)
-  }
-}
-
-function addCore(batch, key, length) {
-  const id = b4a.toString(key, 'hex')
-
-  if (batch.visited.has(id)) return
-  batch.visited.add(id)
-
-  batch.cores.push({ key, length })
-}
-
-function isStaticCore(core) {
-  return !!core.manifest && core.manifest.signers.length === 0
 }
 
 function getBlocksUploadedTo(stream) {
-  if (!stream || !stream.userData) return 0
+  if (!stream?.userData) return 0
   let uploadedTotal = 0
+
   for (const ch of stream.userData) {
-    if (!ch || !ch.userData || !ch.userData.wireData) continue
-    uploadedTotal += ch.userData.stats.wireData.tx
+    if (ch.protocol !== 'hypercore/alpha') continue
+    uploadedTotal += ch.userData?.stats?.wireData?.tx ?? 0
   }
+
   return uploadedTotal
 }
 
-function getClosestMirrorList(key, list, n) {
-  if (!list || !list.length) return []
+module.exports = BlindPeering
+module.exports.pick = pick
 
-  if (n > list.length) n = list.length
-
-  const usedGroups = new Set()
-
-  for (let i = 0; i < n; i++) {
-    let current = null
-    for (let j = i; j < list.length; j++) {
-      if (usedGroups.has(list[j].group)) continue
-      const next = xorDistance(list[j].key, key)
-      if (current && xorDistance.gt(next, current)) continue
-      const tmp = list[i]
-      list[i] = list[j]
-      list[j] = tmp
-      current = next
-    }
-    if (current === null) {
-      // Every remaining peer is from a used group, clear so we keep balancing across groups
-      usedGroups.clear()
-      i--
-      continue
-    }
-    if (list[i].group) usedGroups.add(list[i].group)
-  }
-
-  return list.slice(0, n)
+/**
+ * @param {Uint8Array} target
+ * @param {Array<{ key: Uint8Array, group?: any }>} blindPeers keys are HyperDHTAddress encoded buffers
+ * @param {number} n
+ * @returns {Array<Uint8Array>} the picked keys as given, closest first
+ */
+function pick(target, blindPeers, n) {
+  const infos = toBlindPeerInfos(blindPeers)
+  const closest = pickClosest(target, infos, n)
+  return closest.map((info) => info.encodedKey)
 }
 
 function decodeKey(encodedKey) {
-  // Ensure its a buffer
-  encodedKey = b4a.isBuffer(encodedKey) ? encodedKey : ID.decode(encodedKey)
-
   const { key } = HyperDHTAddress.decode(encodedKey)
   return { key, encodedKey }
 }

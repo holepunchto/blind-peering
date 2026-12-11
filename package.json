@@ -5,7 +5,9 @@
   "main": "index.js",
   "scripts": {
     "format": "prettier --write .",
-    "test": "prettier --check . && lunte"
+    "format:check": "prettier --check .",
+    "test": "npm run format:check && lunte &&  brittle-node test/index.mjs",
+    "test:bare": "brittle-bare -j 4 test/index.mjs"
   },
   "files": [
     "lib/",
@@ -20,7 +22,9 @@
     "hypercore-id-encoding": "^1.3.0",
     "hyperdht": "^6.30.0",
     "hyperdht-address": "^1.0.1",
+    "resolve-reject-promise": "^1.1.0",
     "safety-catch": "^1.0.2",
+    "suspend-resource": "^1.0.1",
     "xor-distance": "^2.0.0"
   },
   "repository": {
@@ -34,14 +38,29 @@
   },
   "homepage": "https://github.com/holepunchto/blind-peering",
   "devDependencies": {
+    "autobase": "^7.28.2",
+    "autobee": "^2.13.6",
+    "bare-events": "^2.10.3",
+    "blind-peer": "^3.18.3",
+    "blind-push-gateway": "^1.0.0",
+    "brittle": "^4.5.0",
+    "corestore": "^7.16.1",
+    "hypercore": "^11.41.0",
+    "hyperswarm": "^4.17.2",
     "lunte": "^1.6.0",
     "prettier": "^3.6.2",
-    "prettier-config-holepunch": "^2.0.0"
+    "prettier-config-holepunch": "^2.0.0",
+    "protomux-rpc-router": "^1.3.0",
+    "test-tmp": "^1.4.0"
   },
   "imports": {
     "os": {
       "bare": "bare-os",
       "default": "os"
+    },
+    "events": {
+      "bare": "bare-events",
+      "default": "events"
     }
   }
 }
