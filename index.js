@@ -32,6 +32,7 @@ class BlindPeering extends SuspendResource {
       wakeup = null,
       gcWait = 2000,
       relayThrough = null,
+      keyPair = null,
       maxBatchMin = MAX_BATCH_MIN,
       maxBatchMax = MAX_BATCH_MAX,
       batchIdleWait = BATCH_IDLE_WAIT,
@@ -62,6 +63,7 @@ class BlindPeering extends SuspendResource {
 
     this.gcWait = gcWait
     this.relayThrough = relayThrough
+    this.keyPair = keyPair
     this.maxBatchMin = maxBatchMin
     this.maxBatchMax = maxBatchMax
     this.batchIdleWait = batchIdleWait
