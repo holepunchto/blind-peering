@@ -1,7 +1,30 @@
 const test = require('brittle')
 const HyperDHTAddress = require('hyperdht-address')
 const b4a = require('b4a')
-const { setup, getPeer, waitUntil, waitUntilStoredOn, sleep } = require('./helpers/index.js')
+const {
+  setup,
+  getPeer,
+  setupPeer,
+  waitUntil,
+  waitUntilStoredOn,
+  sleep
+} = require('./helpers/index.js')
+
+test('core - another peer reads an added core from the blind peer', async (t) => {
+  const { bootstrap, blindPeer, swarm, client, core } = await setup(t)
+  await core.append('block 0')
+  await client.addCore(core, [blindPeer.publicKey])
+  await core.append('block 1')
+  await waitUntilStoredOn(t, [blindPeer], core)
+
+  await client.close()
+  await swarm.destroy()
+
+  const { swarm: readerSwarm, store: readerStore } = await setupPeer(t, bootstrap)
+  readerSwarm.joinPeer(blindPeer.publicKey)
+  const reader = readerStore.get({ key: core.key })
+  t.is(b4a.toString(await reader.get(1)), 'block 1', 'read the core from the blind peer')
+})
 
 test('core - addCore tracks correct blindPeers', async (t) => {
   const { bootstrap, blindPeers, client, core } = await setup(t, { blindPeerAmount: 4 })

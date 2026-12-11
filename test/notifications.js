@@ -2,6 +2,7 @@ const test = require('brittle')
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const HyperDHTAddress = require('hyperdht-address')
+const blindPush = require('blind-push')
 const { once } = require('events')
 const {
   getTestnet,
@@ -15,22 +16,33 @@ const {
   waitUntil
 } = require('./helpers')
 
-// A blind peer forwarding to a push gateway, and a client with a core it already added there
-async function setupNotifications(t, clientOpts) {
-  const { bootstrap } = await getTestnet(t)
-  const { gateway, sentMessages } = await setupPushGateway(t, bootstrap)
-  const { blindPeer } = await initBlindPeer(t, bootstrap, { pushGatewayKeys: [gateway.publicKey] })
+test('notifications - a notification reaches the push gateway and verifies against the core', async (t) => {
+  const { blindPeer, sentMessages, core, client } = await setupNotifications(t)
 
-  const { swarm, store } = await setupPeer(t, bootstrap)
-  const core = store.get({ name: 'core' })
-  await core.append(['block 0', 'block 1'])
-  await core.setUserData('referrer', core.key)
+  const upgrade = { start: 0, length: 1 }
+  const [, response] = await Promise.all([
+    once(blindPeer, 'notification-sent'),
+    client.sendNotification(core, [blindPeer.publicKey], { extra: b4a.from('extra'), upgrade })
+  ])
 
-  const client = createClient(t, swarm.dht, store, clientOpts)
-  await client.addCore(core, [blindPeer.publicKey])
+  t.is(sentMessages.length, 1, 'gateway received one forwarded push')
+  t.is(response.length, core.length, 'returns the blind peer response')
 
-  return { bootstrap, gateway, blindPeer, sentMessages, swarm, store, core, client }
-}
+  const rawPayload = b4a.from(sentMessages[0].android.data.payload, 'base64')
+  const notification = blindPush.decode(rawPayload)
+  t.alike(notification.discoveryKey, core.discoveryKey, 'room discovery key forwarded')
+
+  const result = await blindPush.readNotification(
+    core.state.storage.store,
+    core.key,
+    notification.payload
+  )
+  t.ok(result, 'forwarded payload verifies')
+  t.alike(result.extra, b4a.from('extra'), 'extra')
+  t.alike(result.result.key, core.key, 'targets the sender core')
+  t.is(result.result.block.index, core.length - 1, 'contains the latest block')
+  t.is(result.result.proof.upgrade.length, upgrade.length, 'contains the given upgrade length')
+})
 
 test('notifications - sendNotification sends the notification to the blind peer', async (t) => {
   const { blindPeer, sentMessages, core, client } = await setupNotifications(t)
@@ -321,3 +333,20 @@ test('notifications - blind-peering handles not ready cores for push notificatio
     t.is(sentMessages.length, 2, 'push gateway received the notification when core was not ready')
   }
 })
+
+// A blind peer forwarding to a push gateway, and a client with a core it already added there
+async function setupNotifications(t, clientOpts) {
+  const { bootstrap } = await getTestnet(t)
+  const { gateway, sentMessages } = await setupPushGateway(t, bootstrap)
+  const { blindPeer } = await initBlindPeer(t, bootstrap, { pushGatewayKeys: [gateway.publicKey] })
+
+  const { swarm, store } = await setupPeer(t, bootstrap)
+  const core = store.get({ name: 'core' })
+  await core.append(['block 0', 'block 1'])
+  await core.setUserData('referrer', core.key)
+
+  const client = createClient(t, swarm.dht, store, clientOpts)
+  await client.addCore(core, [blindPeer.publicKey])
+
+  return { bootstrap, gateway, blindPeer, sentMessages, swarm, store, core, client }
+}

@@ -9,6 +9,7 @@ const {
   loadAutobase,
   setupAutobaseHolder,
   getBlindPeerStoredLength,
+  waitUntilStoredOn,
   createClient,
   getPeer,
   waitUntil,
@@ -18,8 +19,23 @@ const {
   recordAddedKeys
 } = require('./helpers')
 
-// faster batching than the defaults, as blind-peer's tests use
 const batchOpts = { batchIdleWait: 250, batchMaxWait: 1000 }
+
+test('autobase - another peer reads an added autobase from the blind peer', async (t) => {
+  const { bootstrap, blindPeer, swarm, base, client } = await setupAutobase(t)
+  await base.append({ block: 0 })
+  await client.addAutobase(base, [blindPeer.publicKey])
+  await base.append({ block: 1 })
+  await waitUntilStoredOn(t, [blindPeer], base.view)
+
+  await client.close()
+  await swarm.destroy()
+
+  const { swarm: readerSwarm, store: readerStore } = await setupPeer(t, bootstrap)
+  readerSwarm.joinPeer(blindPeer.publicKey)
+  const reader = readerStore.get({ key: base.view.key, valueEncoding: 'json' })
+  t.alike(await reader.get(1), { block: 1 }, 'read the view from the blind peer')
+})
 
 test('autobase - client can use a blind-peer to add an autobase', async (t) => {
   const {
