@@ -153,7 +153,7 @@ test('autobee - client coalesces bumps before and after becoming trusted', async
   function countCoresCalls() {
     const calls = { normal: 0, recursive: 0 }
     const cores = bee.cores.bind(bee)
-    bee.cores = async (opts = {}) => {
+    bee.cores = (opts = {}) => {
       calls[opts.recursive ? 'recursive' : 'normal']++
       return cores(opts)
     }
