@@ -15,7 +15,8 @@ const {
   assertUntilOk,
   assertUntilIs,
   sleep,
-  recordAddedKeys
+  recordAddedKeys,
+  unique
 } = require('./helpers')
 
 const batchOpts = { batchIdleWait: 250, batchMaxWait: 1000 }
@@ -463,10 +464,6 @@ test('autobase - the blind peer is not collected while the autobase is tracked',
   await base.close()
   await waitUntil(t, () => client.blindPeers.size === 0, 'collected once the autobase closed')
 })
-
-function unique(keys) {
-  return [...new Set(keys)].sort()
-}
 
 async function setupAutobase(t, { clientOpts = {}, blindPeerOpts = {}, autobaseOpts = {} } = {}) {
   const { bootstrap } = await getTestnet(t)

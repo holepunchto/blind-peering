@@ -253,6 +253,10 @@ function getPeer(client, blindPeer) {
   return client.blindPeers.get(b4a.toString(blindPeer.publicKey, 'hex'))
 }
 
+function unique(keys) {
+  return [...new Set(keys)].sort()
+}
+
 module.exports = {
   getTestnet,
   setup,
@@ -269,5 +273,6 @@ module.exports = {
   waitUntil,
   assertUntilOk,
   assertUntilIs,
-  recordAddedKeys
+  recordAddedKeys,
+  unique
 }

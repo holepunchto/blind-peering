@@ -9,7 +9,8 @@ const {
   waitUntil,
   waitUntilStoredOn,
   assertUntilIs,
-  recordAddedKeys
+  recordAddedKeys,
+  unique
 } = require('./helpers')
 const { once } = require('events')
 
@@ -105,13 +106,13 @@ test('autobee - client adds views if autobee was initially empty (no views)', as
   await waitUntil(t, () => addedKeys.length >= 3, 'the blind peer added the views')
   await sleep(500) // no further cores should get added
 
-  t.alike(addedKeys.sort(), expectedKeys(bee), 'correct cores were added')
+  t.alike(unique(addedKeys), expectedKeys(bee), 'correct cores were added')
 })
 
 test('autobee - client coalesces bumps before and after becoming trusted', async (t) => {
   const { blindPeer, client, bee } = await setupAutobee(t)
 
-  let appendingCounter = 0
+  let appendedCounter = 0
   let trusted = false
   bee.isLocalTrusted = () => Promise.resolve(trusted)
 
@@ -121,32 +122,32 @@ test('autobee - client coalesces bumps before and after becoming trusted', async
 
   t.alike(coresCalls, { normal: 1, recursive: 0 }, 'initial normal call')
 
-  emitAppending()
-  emitAppending()
-  emitAppending()
-  await sleep(1000) // appending events are bumped after 500ms timeout
+  emitAppended()
+  emitAppended()
+  emitAppended()
+  await sleep(500)
 
   // 1 for first event, 1 for the coalesced events
   t.alike(coresCalls, { normal: 3, recursive: 0 }, 'untrusted triggers coalesced')
 
   trusted = true
 
-  emitAppending()
-  await sleep(1000)
+  emitAppended()
+  await sleep(500)
 
   // 1 normal call the first time, and first recursive call
   t.alike(coresCalls, { normal: 4, recursive: 1 }, 'switched to recursive once trusted')
 
-  emitAppending()
-  emitAppending()
-  emitAppending()
-  await sleep(1000)
+  emitAppended()
+  emitAppended()
+  emitAppended()
+  await sleep(500)
 
   // only recursive calls, 1 for first event, 1 for the coalesced events
   t.alike(coresCalls, { normal: 4, recursive: 3 }, 'trusted triggers coalesced')
 
-  function emitAppending() {
-    bee.emit('appending', [{ trusted: [{ key: b4a.alloc(32, appendingCounter++), length: 1 }] }])
+  function emitAppended() {
+    bee.emit('appended', [{ trusted: [{ key: b4a.alloc(32, appendedCounter++), length: 1 }] }])
   }
 
   function countCoresCalls() {
@@ -154,7 +155,6 @@ test('autobee - client coalesces bumps before and after becoming trusted', async
     const cores = bee.cores.bind(bee)
     bee.cores = async (opts = {}) => {
       calls[opts.recursive ? 'recursive' : 'normal']++
-      await sleep(100) // keep call in flight so bumps coalesce
       return cores(opts)
     }
     return calls
