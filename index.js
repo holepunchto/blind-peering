@@ -231,17 +231,21 @@ class BlindPeering extends SuspendResource {
     }
 
     // shuffle peers for random selection, giving priority to connected ones
-    const sortedPeers = this._getBlindPeers(blindPeers)
-      .map((peer) => ({ peer, rand: Math.random() }))
+    const sortedPeers = blindPeers
+      .map((address) => {
+        const key = b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
+        const connected = this.blindPeers.get(key)?.connected === true
+        return { key, address, connected, rand: Math.random() }
+      })
       .sort((lhs, rhs) => {
-        if (lhs.peer.connected === rhs.peer.connected) return rhs.rand - lhs.rand
-        if (lhs.peer.connected) return -1
+        if (lhs.connected === rhs.connected) return rhs.rand - lhs.rand
+        if (lhs.connected) return -1
         return 1
       })
-      .map(({ peer }) => peer)
 
     const errors = []
-    for (const peer of sortedPeers) {
+    for (const { key, address } of sortedPeers) {
+      const peer = this._getBlindPeer(key, address)
       try {
         const res = await peer.sendNotification(request)
         return res ?? { length: 0 }
@@ -343,13 +347,15 @@ class BlindPeering extends SuspendResource {
       b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
     )
 
-    return keys.map((key, i) => {
-      let peer = this.blindPeers.get(key)
-      if (peer) return peer
-      peer = new BlindPeer(this, key, blindPeers[i])
-      this.blindPeers.set(key, peer)
-      return peer
-    })
+    return keys.map((key, i) => this._getBlindPeer(key, blindPeers[i]))
+  }
+
+  _getBlindPeer(key, address) {
+    let peer = this.blindPeers.get(key)
+    if (peer) return peer
+    peer = new BlindPeer(this, key, address)
+    this.blindPeers.set(key, peer)
+    return peer
   }
 }
 

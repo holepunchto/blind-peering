@@ -5,6 +5,7 @@ const HyperDHTAddress = require('hyperdht-address')
 const blindPush = require('blind-push')
 const { once } = require('events')
 const {
+  setup,
   getTestnet,
   setupPushGateway,
   initBlindPeer,
@@ -332,6 +333,15 @@ test('notifications - blind-peering handles not ready cores for push notificatio
     ])
     t.is(sentMessages.length, 2, 'push gateway received the notification when core was not ready')
   }
+})
+
+test.solo('notifications - sendNotification only creates the blind peers it tries', async (t) => {
+  const { blindPeers, core, client } = await setup(t, { blindPeerAmount: 2 })
+  await core.append('block 0')
+
+  await client.sendNotification(core, [blindPeers[0].publicKey, blindPeers[1].publicKey])
+
+  t.is(client.blindPeers.size, 1, 'only one blind peer')
 })
 
 // A blind peer forwarding to a push gateway, and a client with a core it already added there
