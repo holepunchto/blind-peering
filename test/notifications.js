@@ -335,7 +335,7 @@ test('notifications - blind-peering handles not ready cores for push notificatio
   }
 })
 
-test.solo('notifications - sendNotification only creates the blind peers it tries', async (t) => {
+test('notifications - sendNotification only creates the blind peers it tries', async (t) => {
   const { blindPeers, core, client } = await setup(t, { blindPeerAmount: 2 })
   await core.append('block 0')
 
