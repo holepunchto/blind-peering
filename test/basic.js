@@ -1,7 +1,7 @@
 const test = require('brittle')
 const os = require('os')
 const Backoff = require('../lib/backoff.js')
-const { setup, getPeer, waitUntil, sleep } = require('./helpers/index.js')
+const { setup, waitUntil, sleep } = require('./helpers/index.js')
 
 test('basic - destroying the dht closes blind-peering', async (t) => {
   const { swarm, client } = await setup(t, { blindPeerAmount: 0 })
@@ -17,7 +17,7 @@ test('basic - network change reconnects without waiting for the backoff', async 
   const { blindPeer, swarm, client, core } = await setup(t)
 
   await client.addCore(core, [blindPeer.publicKey])
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
 
   // drop the connection, and make the reconnect wait a long time
   peer.backoff = new Backoff([60_000])
@@ -72,7 +72,7 @@ test('basic - no reconnect spam when the connection closes right after opening',
 
   // 1 if the blind peer destroys the connection before it opens on our side, 2 if it opened and
   // the reconnect is now waiting on the backoff
-  t.ok(getPeer(client, blindPeer).connects <= 2, 'did not reconnect spam')
+  t.ok(client.getBlindPeer(blindPeer.publicKey).connects <= 2, 'did not reconnect spam')
 })
 
 test('basic - the backoff resets after staying connected', async (t) => {
@@ -86,7 +86,7 @@ test('basic - the backoff resets after staying connected', async (t) => {
 
   await client.addCore(core, [blindPeer.publicKey])
 
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
   t.ok(peer.backoff.count > 0, 'not reset yet')
 
   // the second connection stays open, so the backoff resets after backoffResetWait

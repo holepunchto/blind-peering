@@ -69,6 +69,10 @@ Save the returned length and pass it as `upgrade: { start: 0, length }` when sen
 
 Same as `sendNotification`, but runs in the background.
 
+#### `const peer = blindPeering.getBlindPeer(address)`
+
+Get the client-side blind peer for `address` (a HyperDHTAddress encoded buffer or a public key), or `undefined` if there is none.
+
 #### `await blindPeering.suspend()`
 
 Suspend all activity.

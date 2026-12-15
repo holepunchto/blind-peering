@@ -10,7 +10,6 @@ const {
   setupAutobaseHolder,
   waitUntilStoredOn,
   createClient,
-  getPeer,
   waitUntil,
   assertUntilOk,
   assertUntilIs,
@@ -395,7 +394,7 @@ test('autobase - addAutobase in flight when the connection drops is sent again o
   await client.addAutobase(base, [blindPeer.publicKey])
 
   t.ok(dropped, 'first connection was dropped mid-request')
-  t.is(getPeer(client, blindPeer).connects, 2, 'accepted on the second connection')
+  t.is(client.getBlindPeer(blindPeer.publicKey).connects, 2, 'accepted on the second connection')
   t.is(client.stats.addCoresTx, 4, 'both batches sent again on the new connection')
   t.ok(await blindPeer.db.getCoreRecord(base.local.key), 'writer accepted')
 })

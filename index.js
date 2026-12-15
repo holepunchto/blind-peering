@@ -121,7 +121,7 @@ class BlindPeering extends SuspendResource {
     if (core.closing) throw BlindPeeringError.CORE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
-    const peers = this._getBlindPeers(blindPeers)
+    const peers = this._getOrCreateBlindPeers(blindPeers)
     if (peers.length === 0) return
 
     const key = b4a.toString(core.key, 'hex')
@@ -147,7 +147,7 @@ class BlindPeering extends SuspendResource {
     if (base.closing) throw BlindPeeringError.AUTOBASE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
-    const peers = this._getBlindPeers(blindPeers)
+    const peers = this._getOrCreateBlindPeers(blindPeers)
     if (peers.length === 0) return
 
     let tracker = this.bases.get(base)
@@ -173,7 +173,7 @@ class BlindPeering extends SuspendResource {
     if (bee.closing) throw BlindPeeringError.AUTOBEE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
 
-    const peers = this._getBlindPeers(blindPeers)
+    const peers = this._getOrCreateBlindPeers(blindPeers)
     if (peers.length === 0) return
 
     let tracker = this.bees.get(bee)
@@ -231,17 +231,20 @@ class BlindPeering extends SuspendResource {
     }
 
     // shuffle peers for random selection, giving priority to connected ones
-    const sortedPeers = this._getBlindPeers(blindPeers)
-      .map((peer) => ({ peer, rand: Math.random() }))
+    const sortedPeers = blindPeers
+      .map((address) => {
+        const connected = this.getBlindPeer(address)?.connected === true
+        return { address, connected, rand: Math.random() }
+      })
       .sort((lhs, rhs) => {
-        if (lhs.peer.connected === rhs.peer.connected) return rhs.rand - lhs.rand
-        if (lhs.peer.connected) return -1
+        if (lhs.connected === rhs.connected) return rhs.rand - lhs.rand
+        if (lhs.connected) return -1
         return 1
       })
-      .map(({ peer }) => peer)
 
     const errors = []
-    for (const peer of sortedPeers) {
+    for (const { address } of sortedPeers) {
+      const peer = this._getOrCreateBlindPeer(decodeKey(address))
       try {
         const res = await peer.sendNotification(request)
         return res ?? { length: 0 }
@@ -256,6 +259,31 @@ class BlindPeering extends SuspendResource {
 
   sendNotificationBackground(core, blindPeers, opts) {
     this.sendNotification(core, blindPeers, opts).catch(safetyCatch)
+  }
+
+  /**
+   * @param {Uint8Array} address HyperDHTAddress encoded buffer
+   * @returns {BlindPeer|undefined}
+   */
+  getBlindPeer(address) {
+    return this.blindPeers.get(decodeKey(address).hexKey)
+  }
+
+  /**
+   * @param {Array<Uint8Array>} blindPeers HyperDHTAddress encoded buffers
+   * @returns {Array<BlindPeer>}
+   */
+  _getOrCreateBlindPeers(blindPeers) {
+    const decoded = blindPeers.map(decodeKey)
+    return decoded.map((d) => this._getOrCreateBlindPeer(d))
+  }
+
+  _getOrCreateBlindPeer({ hexKey, encodedKey }) {
+    let peer = this.blindPeers.get(hexKey)
+    if (peer) return peer
+    peer = new BlindPeer(this, hexKey, encodedKey)
+    this.blindPeers.set(hexKey, peer)
+    return peer
   }
 
   async _waitNotificationRateLimit() {
@@ -333,24 +361,6 @@ class BlindPeering extends SuspendResource {
       }
     }
   }
-
-  /**
-   * @param {Array<Uint8Array>} blindPeers HyperDHTAddress encoded buffers
-   * @returns {Array<BlindPeer>}
-   */
-  _getBlindPeers(blindPeers) {
-    const keys = blindPeers.map((address) =>
-      b4a.toString(HyperDHTAddress.decode(address).key, 'hex')
-    )
-
-    return keys.map((key, i) => {
-      let peer = this.blindPeers.get(key)
-      if (peer) return peer
-      peer = new BlindPeer(this, key, blindPeers[i])
-      this.blindPeers.set(key, peer)
-      return peer
-    })
-  }
 }
 
 function getBlocksUploadedTo(stream) {
@@ -382,7 +392,7 @@ function pick(target, blindPeers, n) {
 
 function decodeKey(encodedKey) {
   const { key } = HyperDHTAddress.decode(encodedKey)
-  return { key, encodedKey }
+  return { key, hexKey: b4a.toString(key, 'hex'), encodedKey }
 }
 
 function toBlindPeerInfos(blindPeers) {

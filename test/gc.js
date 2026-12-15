@@ -1,5 +1,5 @@
 const test = require('brittle')
-const { setup, getPeer, sleep, assertUntilOk, assertUntilIs } = require('./helpers')
+const { setup, sleep, assertUntilOk, assertUntilIs } = require('./helpers')
 
 test('gc - blind peer is gced once it has no cores', async (t) => {
   const { blindPeer, client, store, core } = await setup(t, { clientOpts: { gcWait: 10 } })
@@ -8,7 +8,7 @@ test('gc - blind peer is gced once it has no cores', async (t) => {
   await client.addCore(core, [blindPeer.publicKey])
   await client.addCore(core2, [blindPeer.publicKey])
 
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
   t.is(peer.cores.size, 2, 'client has 2 cores (sanity check)')
 
   await core.close()
@@ -29,7 +29,7 @@ test('gc - blind peer leaves gc when a core is added again', async (t) => {
   const { blindPeer, client, store, core } = await setup(t, { clientOpts: { gcWait: 10_000 } })
 
   await client.addCore(core, [blindPeer.publicKey])
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
 
   await core.close()
   await assertUntilOk(t, () => client._gc.has(peer), 'peer entered gc after its core closed')
@@ -37,14 +37,14 @@ test('gc - blind peer leaves gc when a core is added again', async (t) => {
   await client.addCore(store.get({ name: 'core' }), [blindPeer.publicKey])
   t.absent(client._gc.has(peer), 'peer left gc')
   t.is(client._gcTimer, null, 'gc timer stopped')
-  t.is(getPeer(client, blindPeer), peer, 'existing peer reused')
+  t.is(client.getBlindPeer(blindPeer.publicKey), peer, 'existing peer reused')
 })
 
 test('gc - no gc while suspended, gc resumes after resume', async (t) => {
   const { blindPeer, client, core } = await setup(t, { clientOpts: { gcWait: 10 } })
 
   await client.addCore(core, [blindPeer.publicKey])
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
 
   await client.suspend()
   await core.close()
