@@ -248,6 +248,10 @@ function recordAddedKeys(blindPeer) {
   return addedKeys
 }
 
+function unique(keys) {
+  return [...new Set(keys)].sort()
+}
+
 module.exports = {
   getTestnet,
   setup,
@@ -263,5 +267,6 @@ module.exports = {
   waitUntil,
   assertUntilOk,
   assertUntilIs,
-  recordAddedKeys
+  recordAddedKeys,
+  unique
 }
