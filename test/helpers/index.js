@@ -248,11 +248,6 @@ function recordAddedKeys(blindPeer) {
   return addedKeys
 }
 
-// the client side BlindPeer for a blind peer instance
-function getPeer(client, blindPeer) {
-  return client.blindPeers.get(b4a.toString(blindPeer.publicKey, 'hex'))
-}
-
 module.exports = {
   getTestnet,
   setup,
@@ -263,7 +258,6 @@ module.exports = {
   loadAutobase,
   setupAutobaseHolder,
   setupAutobeeHolder,
-  getPeer,
   waitUntilStoredOn,
   sleep,
   waitUntil,

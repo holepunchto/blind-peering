@@ -1,14 +1,7 @@
 const test = require('brittle')
 const HyperDHTAddress = require('hyperdht-address')
 const b4a = require('b4a')
-const {
-  setup,
-  getPeer,
-  setupPeer,
-  waitUntil,
-  waitUntilStoredOn,
-  sleep
-} = require('./helpers/index.js')
+const { setup, setupPeer, waitUntil, waitUntilStoredOn, sleep } = require('./helpers/index.js')
 
 test('core - another peer reads an added core from the blind peer', async (t) => {
   const { bootstrap, blindPeer, swarm, client, core } = await setup(t)
@@ -40,10 +33,10 @@ test('core - addCore tracks correct blindPeers', async (t) => {
   ])
 
   t.is(client.blindPeers.size, 4, '4 blind peers were added')
-  t.ok(client.blindPeers.has(b4a.toString(keys[0], 'hex')), '[0] tracked')
-  t.ok(client.blindPeers.has(b4a.toString(keys[1], 'hex')), '[1] tracked')
-  t.ok(client.blindPeers.has(b4a.toString(keys[2], 'hex')), '[2] tracked')
-  t.ok(client.blindPeers.has(b4a.toString(keys[3], 'hex')), '[3] tracked')
+  t.ok(client.getBlindPeer(keys[0]), '[0] tracked')
+  t.ok(client.getBlindPeer(keys[1]), '[1] tracked')
+  t.ok(client.getBlindPeer(keys[2]), '[2] tracked')
+  t.ok(client.getBlindPeer(keys[3]), '[3] tracked')
 })
 
 test('core - can add a core', async (t) => {
@@ -110,7 +103,7 @@ test('core - repeated addCore sends once', async (t) => {
     client.addCore(core2, [blindPeer.publicKey])
   ])
 
-  t.is(getPeer(client, blindPeer).cores.size, 2, 'one entry per core')
+  t.is(client.getBlindPeer(blindPeer.publicKey).cores.size, 2, 'one entry per core')
   t.is(client.stats.addCore, 2, 'one add per core')
   t.is(client.stats.addCoresTx, 2, 'one tx per core')
   t.is(blindPeer.stats.addCoresRx, 2, 'one rx per core')
@@ -128,7 +121,7 @@ test('core - multiple addCore before connecting are all sent once connected', as
     client.addCore(core3, [blindPeer.publicKey])
   ])
 
-  t.is(getPeer(client, blindPeer).connects, 1, 'one connection')
+  t.is(client.getBlindPeer(blindPeer.publicKey).connects, 1, 'one connection')
   t.is(client.stats.addCoresTx, 3, 'one tx per core')
   t.is(blindPeer.stats.addCoresRx, 3, 'blind peer received all')
   t.is(blindPeer.digest.cores, 3, 'blind peer stored all')
@@ -147,7 +140,7 @@ test('core - addCore in flight when the connection drops is sent again on reconn
   await client.addCore(core, [blindPeer.publicKey])
 
   t.ok(dropped, 'first connection was dropped mid-request')
-  t.is(getPeer(client, blindPeer).connects, 2, 'accepted on the second connection')
+  t.is(client.getBlindPeer(blindPeer.publicKey).connects, 2, 'accepted on the second connection')
   t.is(client.stats.addCoresTx, 2, 'sent again on the new connection')
 })
 
@@ -165,7 +158,7 @@ test('core - addCore retries on the same connection when rate limited', async (t
   ])
 
   t.is(blindPeer.stats.referrerRateLimited, 1, 'one request was rate limited')
-  t.is(getPeer(client, blindPeer).connects, 1, 'same connection')
+  t.is(client.getBlindPeer(blindPeer.publicKey).connects, 1, 'same connection')
   t.is(client.stats.addCoresTx, 3, 'sent again after the rate limit')
   t.is(client.stats.addCoresTxRetries, 1, 'one retry')
   t.is(blindPeer.digest.cores, 2, 'blind peer stored both')
@@ -312,6 +305,6 @@ test('core - an error the blind peer cannot recover from rejects the add and rem
     'add rejected'
   )
   t.is(client.stats.addCoresTx, 1, 'not retried')
-  t.is(getPeer(client, blindPeer).cores.size, 0, 'entry removed')
+  t.is(client.getBlindPeer(blindPeer.publicKey).cores.size, 0, 'entry removed')
   t.is(client.cores.size, 0, 'tracker removed')
 })

@@ -11,7 +11,6 @@ const {
   initBlindPeer,
   setupPeer,
   createClient,
-  getPeer,
   assertUntilIs,
   sleep,
   waitUntil
@@ -237,12 +236,12 @@ test('notifications - a pending notification keeps the blind peer from being col
 
 test('notifications - sendNotification to a HyperDHT address reuses the existing blind peer', async (t) => {
   const { bootstrap, blindPeer, core, client } = await setupNotifications(t)
-  const peer = getPeer(client, blindPeer)
+  const peer = client.getBlindPeer(blindPeer.publicKey)
 
   await client.sendNotification(core, [HyperDHTAddress.encode(blindPeer.publicKey, bootstrap)])
 
   t.is(client.blindPeers.size, 1, 'no second blind peer')
-  t.is(getPeer(client, blindPeer), peer, 'same blind peer')
+  t.is(client.getBlindPeer(blindPeer.publicKey), peer, 'same blind peer')
   t.is(blindPeer.stats.notificationsSent, 1, 'sent')
 })
 
