@@ -1,5 +1,6 @@
 const test = require('brittle')
 const os = require('os')
+const promClient = require('bare-prom-client')
 const Backoff = require('../lib/backoff.js')
 const { setup, waitUntil, sleep } = require('./helpers/index.js')
 
@@ -106,4 +107,30 @@ test('basic - relayThrough opt passed through', async (t) => {
   const { blindPeer, client, core } = await setup(t, { clientOpts: { relayThrough } })
 
   await client.addCore(core, [blindPeer.publicKey])
+})
+
+test('basic - registers all metrics', async (t) => {
+  const { client } = await setup(t)
+  client.registerMetrics(promClient)
+  t.teardown(() => {
+    promClient.register.clear()
+  })
+
+  const metrics = await promClient.register.metrics()
+  t.ok(metrics.includes('blind_peering_add_core 0'), 'add_core')
+  t.ok(metrics.includes('blind_peering_add_autobase 0'), 'add_autobase')
+  t.ok(metrics.includes('blind_peering_add_autobee 0'), 'add_autobee')
+  t.ok(metrics.includes('blind_peering_send_notification 0'), 'send_notification')
+  t.ok(metrics.includes('blind_peering_add_cores_tx 0'), 'add_cores_tx')
+  t.ok(metrics.includes('blind_peering_add_cores_tx_retries 0'), 'add_cores_tx_retries')
+  t.ok(metrics.includes('blind_peering_notifications_tx 0'), 'notifications_tx')
+  t.ok(metrics.includes('blind_peering_core_trackers_created 0'), 'core_trackers_created')
+  t.ok(metrics.includes('blind_peering_core_trackers_destroyed 0'), 'core_trackers_destroyed')
+  t.ok(metrics.includes('blind_peering_autobase_trackers_created 0'), 'autobase_trackers_created')
+  t.ok(
+    metrics.includes('blind_peering_autobase_trackers_destroyed 0'),
+    'autobase_trackers_destroyed'
+  )
+  t.ok(metrics.includes('blind_peering_autobee_trackers_created 0'), 'autobee_trackers_created')
+  t.ok(metrics.includes('blind_peering_autobee_trackers_destroyed 0'), 'autobee_trackers_destroyed')
 })
