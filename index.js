@@ -382,6 +382,38 @@ class BlindPeering {
     this.closed = true
     return Promise.resolve() // atm nothing async but keep signature
   }
+
+  registerMetrics(promClient) {
+    const self = this
+    new promClient.Gauge({
+      name: 'blind_peering_add_core',
+      help: 'Number of deduplicated addCore method calls',
+      collect() {
+        this.set(self.stats.addCore)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_autobase',
+      help: 'Number of deduplicated addAutobase method calls',
+      collect() {
+        this.set(self.stats.addAutobase)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_cores_tx',
+      help: 'Number of addCores wire batches sent',
+      collect() {
+        this.set(self.stats.addCoresTx)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_notifications_tx',
+      help: 'Number of notifications wire requests sent',
+      collect() {
+        this.set(self.stats.notificationsTx)
+      }
+    })
+  }
 }
 
 class BlindPeer {
