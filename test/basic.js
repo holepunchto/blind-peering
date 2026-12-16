@@ -1,5 +1,6 @@
 const test = require('brittle')
 const os = require('os')
+const promClient = require('bare-prom-client')
 const Backoff = require('../lib/backoff.js')
 const { setup, waitUntil, sleep } = require('./helpers/index.js')
 
@@ -106,4 +107,50 @@ test('basic - relayThrough opt passed through', async (t) => {
   const { blindPeer, client, core } = await setup(t, { clientOpts: { relayThrough } })
 
   await client.addCore(core, [blindPeer.publicKey])
+})
+
+test('basic - registers all metrics', async (t) => {
+  const { client } = await setup(t)
+  client.registerMetrics(promClient)
+  t.teardown(() => {
+    promClient.register.clear()
+  })
+
+  client.stats.addCore = 1
+  client.stats.addAutobase = 2
+  client.stats.addAutobee = 3
+  client.stats.sendNotification = 4
+  client.stats.addCoresTx = 5
+  client.stats.addCoresTxRetries = 6
+  client.stats.notificationsTx = 7
+  client.stats.coreTrackersCreated = 8
+  client.stats.coreTrackersDestroyed = 9
+  client.stats.autobaseTrackersCreated = 10
+  client.stats.autobaseTrackersDestroyed = 11
+  client.stats.autobeeTrackersCreated = 12
+  client.stats.autobeeTrackersDestroyed = 13
+
+  const metrics = await promClient.register.metrics()
+  t.ok(metrics.includes('blind_peering_add_core 1\n'), 'add_core')
+  t.ok(metrics.includes('blind_peering_add_autobase 2\n'), 'add_autobase')
+  t.ok(metrics.includes('blind_peering_add_autobee 3\n'), 'add_autobee')
+  t.ok(metrics.includes('blind_peering_send_notification 4\n'), 'send_notification')
+  t.ok(metrics.includes('blind_peering_add_cores_tx 5\n'), 'add_cores_tx')
+  t.ok(metrics.includes('blind_peering_add_cores_tx_retries 6\n'), 'add_cores_tx_retries')
+  t.ok(metrics.includes('blind_peering_notifications_tx 7\n'), 'notifications_tx')
+  t.ok(metrics.includes('blind_peering_core_trackers_created 8\n'), 'core_trackers_created')
+  t.ok(metrics.includes('blind_peering_core_trackers_destroyed 9\n'), 'core_trackers_destroyed')
+  t.ok(
+    metrics.includes('blind_peering_autobase_trackers_created 10\n'),
+    'autobase_trackers_created'
+  )
+  t.ok(
+    metrics.includes('blind_peering_autobase_trackers_destroyed 11\n'),
+    'autobase_trackers_destroyed'
+  )
+  t.ok(metrics.includes('blind_peering_autobee_trackers_created 12\n'), 'autobee_trackers_created')
+  t.ok(
+    metrics.includes('blind_peering_autobee_trackers_destroyed 13\n'),
+    'autobee_trackers_destroyed'
+  )
 })

@@ -361,6 +361,101 @@ class BlindPeering extends SuspendResource {
       }
     }
   }
+
+  registerMetrics(promClient) {
+    const self = this
+    new promClient.Gauge({
+      name: 'blind_peering_add_core',
+      help: 'Number of deduplicated addCore method calls',
+      collect() {
+        this.set(self.stats.addCore)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_autobase',
+      help: 'Number of deduplicated addAutobase method calls',
+      collect() {
+        this.set(self.stats.addAutobase)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_autobee',
+      help: 'Number of deduplicated addAutobee method calls',
+      collect() {
+        this.set(self.stats.addAutobee)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_send_notification',
+      help: 'Number of sendNotification method calls',
+      collect() {
+        this.set(self.stats.sendNotification)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_cores_tx',
+      help: 'Number of addCores wire batches sent',
+      collect() {
+        this.set(self.stats.addCoresTx)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_notifications_tx',
+      help: 'Number of notifications wire requests sent',
+      collect() {
+        this.set(self.stats.notificationsTx)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_add_cores_tx_retries',
+      help: 'Number of addCores wire batches retried',
+      collect() {
+        this.set(self.stats.addCoresTxRetries)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_core_trackers_created',
+      help: 'Number of new cores tracked',
+      collect() {
+        this.set(self.stats.coreTrackersCreated)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_core_trackers_destroyed',
+      help: 'Number of cores that stopped tracking',
+      collect() {
+        this.set(self.stats.coreTrackersDestroyed)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_autobase_trackers_created',
+      help: 'Number of new autobases tracked',
+      collect() {
+        this.set(self.stats.autobaseTrackersCreated)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_autobase_trackers_destroyed',
+      help: 'Number of autobases that stopped tracking',
+      collect() {
+        this.set(self.stats.autobaseTrackersDestroyed)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_autobee_trackers_created',
+      help: 'Number of new autobees tracked',
+      collect() {
+        this.set(self.stats.autobeeTrackersCreated)
+      }
+    })
+    new promClient.Gauge({
+      name: 'blind_peering_autobee_trackers_destroyed',
+      help: 'Number of autobees that stopped tracking',
+      collect() {
+        this.set(self.stats.autobeeTrackersDestroyed)
+      }
+    })
+  }
 }
 
 function getBlocksUploadedTo(stream) {
