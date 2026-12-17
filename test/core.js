@@ -1,7 +1,14 @@
 const test = require('brittle')
 const HyperDHTAddress = require('hyperdht-address')
 const b4a = require('b4a')
-const { setup, setupPeer, waitUntil, waitUntilStoredOn, sleep } = require('./helpers/index.js')
+const {
+  setup,
+  setupPeer,
+  waitUntil,
+  waitUntilStoredOn,
+  assertUntilIs,
+  sleep
+} = require('./helpers/index.js')
 
 test('core - another peer reads an added core from the blind peer', async (t) => {
   const { bootstrap, blindPeer, swarm, client, core } = await setup(t)
@@ -17,6 +24,33 @@ test('core - another peer reads an added core from the blind peer', async (t) =>
   readerSwarm.joinPeer(blindPeer.publicKey)
   const reader = readerStore.get({ key: core.key })
   t.is(b4a.toString(await reader.get(1)), 'block 1', 'read the core from the blind peer')
+})
+
+test('core - other clients help upload a core even if they did not add it', async (t) => {
+  const { bootstrap, blindPeer, swarm, core, client } = await setup(t)
+  await core.append(['block 0', 'block 1'])
+  await swarm.listen()
+
+  await client.addCore(core, [blindPeer.publicKey])
+  await waitUntilStoredOn(t, [blindPeer], core)
+  await client.close()
+
+  await core.append('block 2')
+
+  const peer2 = await setup(t, { bootstrap })
+
+  const copy = peer2.store.get({ key: core.key })
+  peer2.swarm.joinPeer(swarm.keyPair.publicKey)
+  await Promise.all([copy.get(0), copy.get(1), copy.get(2)])
+
+  const blindPeerCopy = blindPeer.store.get({ key: core.key })
+  await blindPeerCopy.ready()
+  t.is(blindPeerCopy.contiguousLength, 2, 'sanity: blind peer has 2 blocks')
+
+  // peer2 adds just its own core, not copy directly
+  await peer2.client.addCore(peer2.core, [blindPeer.publicKey])
+
+  await assertUntilIs(t, () => blindPeerCopy.contiguousLength, 3, 'blind peer synced')
 })
 
 test('core - addCore tracks correct blindPeers', async (t) => {

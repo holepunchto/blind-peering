@@ -464,6 +464,43 @@ test('autobase - the blind peer is not collected while the autobase is tracked',
   await waitUntil(t, () => client.blindPeers.size === 0, 'collected once the autobase closed')
 })
 
+test('autobase - close clears the pending batch timers', async (t) => {
+  const { blindPeer, base, client } = await setupAutobase(t, {
+    clientOpts: { batchIdleWait: 1_000_000, batchMaxWait: 1_000_000 }
+  })
+
+  await client.addAutobase(base, [blindPeer.publicKey])
+  await client.close()
+
+  t.pass('unless the test hangs, this test passed')
+})
+
+test('autobase - closing blind-peering removes the autobase listeners', async (t) => {
+  const { blindPeer, base, client } = await setupAutobase(t)
+
+  t.is(base.listenerCount('close'), 0, 'base 0 "close" listeners initially')
+  t.is(base.listenerCount('writer'), 0, 'base 0 "writer" listeners initially')
+  t.is(base.listenerCount('reboot'), 0, 'base 0 "reboot" listeners initially')
+  t.is(base.core.listenerCount('migrate'), 0, 'base core 0 "migrate" listeners initially')
+
+  await client.addAutobase(base, [blindPeer.publicKey])
+
+  t.is(base.listenerCount('close'), 1, 'base 1 "close" listener after adding')
+  t.is(base.listenerCount('writer'), 1, 'base 1 "writer" listener after adding')
+  t.is(base.listenerCount('reboot'), 1, 'base 1 "reboot" listener after adding')
+  t.is(base.core.listenerCount('migrate'), 1, 'base core 1 "migrate" listener after adding')
+
+  const peer = client.getBlindPeer(blindPeer.publicKey)
+  await client.close()
+
+  t.is(peer.destroyed, true, 'closing blind-peering destroyed the peer')
+  t.is(base.listenerCount('close'), 0, 'base 0 "close" listeners after close')
+  t.is(base.listenerCount('writer'), 0, 'base 0 "writer" listeners after close')
+  t.is(base.listenerCount('reboot'), 0, 'base 0 "reboot" listeners after close')
+  t.is(base.core.listenerCount('migrate'), 0, 'base core 0 "migrate" listeners after close')
+  t.is(peer.bases.size, 0, 'destroy clears the bases of the peer')
+})
+
 async function setupAutobase(t, { clientOpts = {}, blindPeerOpts = {}, autobaseOpts = {} } = {}) {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap, blindPeerOpts)

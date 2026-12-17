@@ -13,7 +13,8 @@ const {
   createClient,
   assertUntilIs,
   sleep,
-  waitUntil
+  waitUntil,
+  waitUntilStoredOn
 } = require('./helpers')
 
 test('notifications - a notification reaches the push gateway and verifies against the core', async (t) => {
@@ -42,6 +43,38 @@ test('notifications - a notification reaches the push gateway and verifies again
   t.alike(result.result.key, core.key, 'targets the sender core')
   t.is(result.result.block.index, core.length - 1, 'contains the latest block')
   t.is(result.result.proof.upgrade.length, upgrade.length, 'contains the given upgrade length')
+})
+
+test('notifications - a peer that never added the core sends a notification the blind peer is behind on', async (t) => {
+  const { bootstrap, blindPeer, sentMessages, swarm, core, client } = await setupNotifications(t)
+  await waitUntilStoredOn(t, [blindPeer], core)
+  await client.close()
+  await swarm.listen()
+
+  await core.append('block 2')
+
+  // needs both sides to have a passive corestore, otherwise this side will
+  // set up hypercore replication for the core always
+  const { swarm: swarm2, store: store2 } = await setupPeer(t, bootstrap, {
+    storeOpts: { active: false }
+  })
+  const copy = store2.get({ key: core.key })
+  swarm2.joinPeer(swarm.keyPair.publicKey)
+  await copy.get(2)
+
+  const blindPeerCopy = blindPeer.store.get({ key: core.key })
+  await blindPeerCopy.ready()
+  t.is(blindPeerCopy.contiguousLength, 2, 'sanity: blind peer has 2 blocks')
+
+  const client2 = createClient(t, swarm2.dht, store2)
+  const [, response] = await Promise.all([
+    once(blindPeer, 'notification-sent'),
+    client2.sendNotification(copy, [blindPeer.publicKey])
+  ])
+
+  t.is(blindPeerCopy.contiguousLength, 3, 'blind peer has 3 blocks')
+  t.is(sentMessages.length, 1, 'gateway received one forwarded push')
+  t.is(response.length, 3, 'blind peer responded with length 3')
 })
 
 test('notifications - sendNotification sends the notification to the blind peer', async (t) => {

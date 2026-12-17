@@ -151,10 +151,10 @@ async function setupPushGateway(t, bootstrap, { send } = {}) {
   return { gateway, sentMessages }
 }
 
-async function setupPeer(t, bootstrap) {
+async function setupPeer(t, bootstrap, { storeOpts = {} } = {}) {
   const storage = await tmpDir(t)
   const swarm = new Hyperswarm({ bootstrap })
-  const store = new Corestore(storage)
+  const store = new Corestore(storage, storeOpts)
 
   const order = clientCounter++
   swarm.on('connection', (c) => {
@@ -222,9 +222,9 @@ async function assertUntilIs(t, actual, expected, message, { timeout = 10_000 } 
 
 async function setup(
   t,
-  { blindPeerOpts = {}, coreOpts = {}, clientOpts = {}, blindPeerAmount = 1 } = {}
+  { blindPeerOpts = {}, coreOpts = {}, clientOpts = {}, blindPeerAmount = 1, bootstrap = null } = {}
 ) {
-  const { bootstrap } = await getTestnet(t)
+  bootstrap ??= (await getTestnet(t)).bootstrap
 
   const blindPeers = []
   for (let i = 0; i < blindPeerAmount; i++) {
