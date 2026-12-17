@@ -285,6 +285,8 @@ test('autobee - close clears the pending bump timer', async (t) => {
   })
 
   await client.addAutobee(bee, [blindPeer.publicKey])
+  // only an anchor or a static writer queues a bump on the idle timer
+  await Promise.all([once(bee, 'anchor'), bee.append(JSON.stringify({ anchor: true }))])
   await client.close()
 
   t.pass('unless the test hangs, this test passed')
