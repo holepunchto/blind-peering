@@ -279,6 +279,45 @@ test('autobee - an anchor is sent with the next bump', async (t) => {
   )
 })
 
+test('autobee - close clears the pending bump timer', async (t) => {
+  const { blindPeer, client, bee } = await setupAutobee(t, {
+    clientOpts: { batchIdleWait: 1_000_000 }
+  })
+
+  await client.addAutobee(bee, [blindPeer.publicKey])
+  // only an anchor or a static writer queues a bump on the idle timer
+  await Promise.all([once(bee, 'anchor'), bee.append(JSON.stringify({ anchor: true }))])
+  await client.close()
+
+  t.pass('unless the test hangs, this test passed')
+})
+
+test('autobee - closing blind-peering removes the autobee listeners', async (t) => {
+  const { blindPeer, bee, client } = await setupAutobee(t)
+
+  t.is(bee.listenerCount('close'), 0, 'bee 0 "close" listeners initially')
+  t.is(bee.listenerCount('writer'), 0, 'bee 0 "writer" listeners initially')
+  t.is(bee.listenerCount('anchor'), 0, 'bee 0 "anchor" listeners initially')
+  t.is(bee.listenerCount('appended'), 0, 'bee 0 "appended" listeners initially')
+
+  await client.addAutobee(bee, [blindPeer.publicKey])
+
+  t.is(bee.listenerCount('close'), 1, 'bee 1 "close" listener after adding')
+  t.is(bee.listenerCount('writer'), 1, 'bee 1 "writer" listener after adding')
+  t.is(bee.listenerCount('anchor'), 1, 'bee 1 "anchor" listener after adding')
+  t.is(bee.listenerCount('appended'), 1, 'bee 1 "appended" listener after adding')
+
+  const peer = client.getBlindPeer(blindPeer.publicKey)
+  await client.close()
+
+  t.is(peer.destroyed, true, 'closing blind-peering destroyed the peer')
+  t.is(bee.listenerCount('close'), 0, 'bee 0 "close" listeners after close')
+  t.is(bee.listenerCount('writer'), 0, 'bee 0 "writer" listeners after close')
+  t.is(bee.listenerCount('anchor'), 0, 'bee 0 "anchor" listeners after close')
+  t.is(bee.listenerCount('appended'), 0, 'bee 0 "appended" listeners after close')
+  t.is(peer.bees.size, 0, 'destroy clears the bees of the peer')
+})
+
 async function setupAutobee(t, { clientOpts = {}, empty = false } = {}) {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap)
