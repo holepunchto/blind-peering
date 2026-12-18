@@ -342,3 +342,48 @@ test('core - an error the blind peer cannot recover from rejects the add and rem
   t.is(client.getBlindPeer(blindPeer.publicKey).cores.size, 0, 'entry removed')
   t.is(client.cores.size, 0, 'tracker removed')
 })
+
+test('core - addCore rejects after the constructor timeout and stops tracking', async (t) => {
+  const { blindPeer, client, core } = await setup(t, { clientOpts: { timeout: 100 } })
+  await blindPeer.close()
+
+  await t.exception(client.addCore(core, [blindPeer.publicKey]), /REQUEST_TIMEOUT/)
+  t.is(client.getBlindPeer(blindPeer.publicKey).cores.size, 0, 'entry removed')
+  t.is(client.cores.size, 0, 'tracker removed')
+})
+
+test('core - addCore timeout 0 overrides the constructor timeout', async (t) => {
+  const { blindPeer, client, core } = await setup(t, { clientOpts: { timeout: 100 } })
+  await blindPeer.close()
+
+  client.addCoreBackground(core, [blindPeer.publicKey], { timeout: 0 })
+
+  await sleep(500)
+  t.is(client.cores.size, 1, 'still tracked')
+})
+
+test('core - addCore stops tracking when every waiting caller timed out', async (t) => {
+  const { blindPeer, client, core } = await setup(t)
+  await blindPeer.close()
+
+  const first = client.addCore(core, [blindPeer.publicKey], { timeout: 100 })
+  const second = client.addCore(core, [blindPeer.publicKey], { timeout: 300 })
+
+  await t.exception(first, /REQUEST_TIMEOUT/)
+  t.is(client.cores.size, 1, 'still tracked')
+
+  await t.exception(second, /REQUEST_TIMEOUT/)
+  t.is(client.cores.size, 0, 'tracker removed')
+})
+
+test('core - addCore with a timeout resolves for an already sent core', async (t) => {
+  const { blindPeer, client, core } = await setup(t)
+
+  await client.addCore(core, [blindPeer.publicKey])
+  await blindPeer.close()
+
+  await client.addCore(core, [blindPeer.publicKey], { timeout: 100 })
+
+  t.is(client.cores.size, 1, 'still tracked')
+  t.is(client.getBlindPeer(blindPeer.publicKey).cores.size, 1, 'entry kept')
+})

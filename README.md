@@ -21,6 +21,7 @@ Create a new Blind Peering instance. `dht` is a HyperDHT instance and `store` is
 - `notificationRateLimit`: `{ capacity: 10, interval: 1000, timeout: 10000 }` rate limit for `sendNotification`. Pass `null` to disable.
 - `client`: `{ name, version }` optional identifier of the application using blind-peering, sent to blind peers in the connection handshake.
 - `skipConnectionMetadata` if set to `true`, client does not include any non-essential metadata in the connection to the blind peer.
+- `timeout`: default timeout in ms for `addCore`, `addAutobase` and `addAutobee` (default `0`, no timeout).
 
 #### `await blindPeering.addCore(core, blindPeers, opts)`
 
@@ -30,6 +31,7 @@ Add a Hypercore to the given blind peers. `blindPeers` is a list of blind peer k
 
 - `referrer`: key of a referrer hypercore to pass to the blind peer
 - `priority`: integer indicating the priority to request. See Blind Peer for the possibilities
+- `timeout`: ms to wait for the blind peers to accept, overriding the constructor `timeout`.
 
 #### `blindPeering.addCoreBackground(core, blindPeers, opts)`
 

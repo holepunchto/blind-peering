@@ -501,6 +501,18 @@ test('autobase - closing blind-peering removes the autobase listeners', async (t
   t.is(peer.bases.size, 0, 'destroy clears the bases of the peer')
 })
 
+test('autobase - addAutobase rejects after the timeout and removes it', async (t) => {
+  const { blindPeer, client, base } = await setupAutobase(t)
+  await blindPeer.close()
+
+  await t.exception(
+    client.addAutobase(base, [blindPeer.publicKey], { timeout: 100 }),
+    /REQUEST_TIMEOUT/
+  )
+  t.is(client.bases.size, 0, 'tracker removed')
+  t.is(client.getBlindPeer(blindPeer.publicKey).bases.size, 0, 'entry removed')
+})
+
 async function setupAutobase(t, { clientOpts = {}, blindPeerOpts = {}, autobaseOpts = {} } = {}) {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap, blindPeerOpts)
