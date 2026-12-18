@@ -318,6 +318,18 @@ test('autobee - closing blind-peering removes the autobee listeners', async (t) 
   t.is(peer.bees.size, 0, 'destroy clears the bees of the peer')
 })
 
+test('autobee - addAutobee rejects after the timeout and removes it', async (t) => {
+  const { blindPeer, client, bee } = await setupAutobee(t)
+  await blindPeer.close()
+
+  await t.exception(
+    client.addAutobee(bee, [blindPeer.publicKey], { timeout: 100 }),
+    /REQUEST_TIMEOUT/
+  )
+  t.is(client.bees.size, 0, 'tracker removed')
+  t.is(client.getBlindPeer(blindPeer.publicKey).bees.size, 0, 'entry removed')
+})
+
 async function setupAutobee(t, { clientOpts = {}, empty = false } = {}) {
   const { bootstrap } = await getTestnet(t)
   const { blindPeer } = await initBlindPeer(t, bootstrap)

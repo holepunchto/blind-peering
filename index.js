@@ -43,7 +43,8 @@ class BlindPeering extends SuspendResource {
         interval: NOTIFICATION_INTERVAL,
         timeout: NOTIFICATION_TIMEOUT
       },
-      skipConnectionMetadata = false
+      skipConnectionMetadata = false,
+      timeout = 0
     } = opts
 
     super({ suspended })
@@ -67,6 +68,7 @@ class BlindPeering extends SuspendResource {
     this.batchIdleWait = batchIdleWait
     this.batchMaxWait = batchMaxWait
     this.backoffResetWait = backoffResetWait
+    this.timeout = timeout
     this.notificationRate = {
       limiter: notificationRateLimit
         ? new BucketRateLimiter(
@@ -116,7 +118,7 @@ class BlindPeering extends SuspendResource {
    * @param {import('hypercore')} core
    * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
-  async addCore(core, blindPeers, { referrer = null, priority = 0 } = {}) {
+  async addCore(core, blindPeers, { referrer = null, priority = 0, timeout = this.timeout } = {}) {
     await core.ready()
     if (core.closing) throw BlindPeeringError.CORE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
@@ -131,7 +133,7 @@ class BlindPeering extends SuspendResource {
       this.cores.set(key, tracker)
     }
 
-    await Promise.all(peers.map((peer) => peer.addCore(tracker, { referrer, priority })))
+    await Promise.all(peers.map((peer) => peer.addCore(tracker, { referrer, priority, timeout })))
   }
 
   addCoreBackground(core, blindPeers, opts) {
@@ -142,7 +144,11 @@ class BlindPeering extends SuspendResource {
    * @param {import('autobase')} base
    * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
-  async addAutobase(base, blindPeers, { referrer = null, priority = 1 } = {}) {
+  async addAutobase(
+    base,
+    blindPeers,
+    { referrer = null, priority = 1, timeout = this.timeout } = {}
+  ) {
     await base.ready()
     if (base.closing) throw BlindPeeringError.AUTOBASE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
@@ -157,7 +163,9 @@ class BlindPeering extends SuspendResource {
     }
 
     referrer ??= base.wakeupCapability.key
-    await Promise.all(peers.map((peer) => peer.addAutobase(tracker, { referrer, priority })))
+    await Promise.all(
+      peers.map((peer) => peer.addAutobase(tracker, { referrer, priority, timeout }))
+    )
   }
 
   addAutobaseBackground(base, blindPeers, opts) {
@@ -168,7 +176,11 @@ class BlindPeering extends SuspendResource {
    * @param {import('autobee')} bee
    * @param {Array<Uint8Array>} blindPeers Array of HyperDHTAddress encoded buffers
    */
-  async addAutobee(bee, blindPeers, { referrer = null, priority = 1 } = {}) {
+  async addAutobee(
+    bee,
+    blindPeers,
+    { referrer = null, priority = 1, timeout = this.timeout } = {}
+  ) {
     await bee.ready()
     if (bee.closing) throw BlindPeeringError.AUTOBEE_CLOSED()
     if (this.closing) throw BlindPeeringError.BLIND_PEERING_CLOSED()
@@ -183,7 +195,9 @@ class BlindPeering extends SuspendResource {
     }
 
     referrer ??= bee.wakeupCapability.key
-    await Promise.all(peers.map((peer) => peer.addAutobee(tracker, { referrer, priority })))
+    await Promise.all(
+      peers.map((peer) => peer.addAutobee(tracker, { referrer, priority, timeout }))
+    )
   }
 
   addAutobeeBackground(bee, blindPeers, opts) {
