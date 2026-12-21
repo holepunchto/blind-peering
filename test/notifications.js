@@ -59,6 +59,7 @@ test('notifications - a peer that never added the core sends a notification the 
     storeOpts: { active: false }
   })
   const copy = store2.get({ key: core.key })
+  await copy.ready() // for passive stores, core needs to be ready before joining
   swarm2.joinPeer(swarm.keyPair.publicKey)
   await copy.get(2)
 
