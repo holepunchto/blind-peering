@@ -132,6 +132,7 @@ test('notifications - sendNotification fails when no blind peer is reachable', a
     ['CONNECT_TIMEOUT'],
     'the cause holds the error of each blind peer'
   )
+  t.ok(err.message.endsWith('(CONNECT_TIMEOUT)'), 'the message lists the error of each blind peer')
   t.is(client.stats.sendNotification, 1, 'sendNotification stat')
   t.is(client.stats.notificationsTx, 0, 'nothing sent')
 })
@@ -205,6 +206,10 @@ test('notifications - sendNotification failure holds the error of every blind pe
     err.cause.errors.map((e) => e.code),
     ['NOT_CONNECTED', 'NOT_CONNECTED'],
     'one error per blind peer'
+  )
+  t.ok(
+    err.message.endsWith('(NOT_CONNECTED, NOT_CONNECTED)'),
+    'the message lists the error of each blind peer'
   )
 })
 
