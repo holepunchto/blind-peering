@@ -279,6 +279,23 @@ test('autobee - an anchor is sent with the next bump', async (t) => {
   )
 })
 
+test('autobee - a new local writer is sent right away', async (t) => {
+  const { blindPeer, client, store, bee } = await setupAutobee(t, {
+    clientOpts: { batchIdleWait: 1_000_000 }
+  })
+  await client.addAutobee(bee, [blindPeer.publicKey])
+
+  const writer = store.get({ name: 'new-writer' })
+  await writer.ready()
+  await bee.setLocal(writer.key)
+
+  await waitUntil(
+    t,
+    async () => !!(await blindPeer.db.getCoreRecord(writer.key)),
+    'blind peer has the new writer'
+  )
+})
+
 test('autobee - close clears the pending bump timer', async (t) => {
   const { blindPeer, client, bee } = await setupAutobee(t, {
     clientOpts: { batchIdleWait: 1_000_000 }
@@ -299,6 +316,7 @@ test('autobee - closing blind-peering removes the autobee listeners', async (t) 
   t.is(bee.listenerCount('writer'), 0, 'bee 0 "writer" listeners initially')
   t.is(bee.listenerCount('anchor'), 0, 'bee 0 "anchor" listeners initially')
   t.is(bee.listenerCount('appended'), 0, 'bee 0 "appended" listeners initially')
+  t.is(bee.listenerCount('rotate-local-writer'), 0, 'bee 0 "rotate" listeners initially')
 
   await client.addAutobee(bee, [blindPeer.publicKey])
 
@@ -306,6 +324,7 @@ test('autobee - closing blind-peering removes the autobee listeners', async (t) 
   t.is(bee.listenerCount('writer'), 1, 'bee 1 "writer" listener after adding')
   t.is(bee.listenerCount('anchor'), 1, 'bee 1 "anchor" listener after adding')
   t.is(bee.listenerCount('appended'), 1, 'bee 1 "appended" listener after adding')
+  t.is(bee.listenerCount('rotate-local-writer'), 1, 'bee 1 "rotate" listener after adding')
 
   const peer = client.getBlindPeer(blindPeer.publicKey)
   await client.close()
@@ -315,6 +334,7 @@ test('autobee - closing blind-peering removes the autobee listeners', async (t) 
   t.is(bee.listenerCount('writer'), 0, 'bee 0 "writer" listeners after close')
   t.is(bee.listenerCount('anchor'), 0, 'bee 0 "anchor" listeners after close')
   t.is(bee.listenerCount('appended'), 0, 'bee 0 "appended" listeners after close')
+  t.is(bee.listenerCount('rotate-local-writer'), 0, 'bee 0 "rotate" listeners after close')
   t.is(peer.bees.size, 0, 'destroy clears the bees of the peer')
 })
 
